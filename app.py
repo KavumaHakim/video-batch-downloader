@@ -7,6 +7,8 @@ import faulthandler
 import gc
 import json
 import logging
+import math
+import os
 import re
 import sys
 import threading
@@ -35,6 +37,7 @@ from downloader import (
     drop_unresolvable_path_entries, find_ffmpeg, is_search_query, looks_like_playlist, subtitle_languages, yt_dlp,
 )
 import ffmpeg_setup
+import worker_threads
 from media_files import PlayItem, is_playable
 from search import MAX_RESULTS, SEARCH_SITES, SearchResult, format_duration, format_views, search_videos
 from spotify import DEFAULT_MATCH_SOURCE, MATCH_SOURCES, SpotifyError, looks_like_spotify, spotify_tracks
@@ -320,10 +323,72 @@ def setup_logger() -> logging.Logger:
     logger = logging.getLogger("video_batch_downloader")
     logger.setLevel(logging.INFO)
     if not logger.handlers:
-        handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
+        try:
+            handler: logging.Handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
+        except OSError:
+            # A read-only or locked folder must not stop the app starting;
+            # the log is lost, the app is not.
+            handler = logging.NullHandler()
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         logger.addHandler(handler)
     return logger
+
+
+# The type each saved setting must have. A value of any other type (a hand
+# edit, a file cut short by a hard kill) is dropped and its default used, so a
+# bad settings.json can never stop the window opening.
+_SETTING_TYPES: dict[str, str] = {
+    **dict.fromkeys(("output_folder", "quality", "video_codec", "format", "audio_quality", "subtitles",
+                     "subtitle_langs", "mode", "spotify_source", "ffmpeg_path"), "str"),
+    **dict.fromkeys(("workers", "playlist_limit", "rate_limit_retries", "search_limit",
+                     "player_volume"), "int"),
+    **dict.fromkeys(("skip_existing", "playlists", "playlist_folders", "spotify", "incognito",
+                     "subtitle_auto"), "bool"),
+    "request_pause": "float",
+}
+
+_HISTORY_TEXT_FIELDS = ("url", "status", "title", "timestamp", "output_path", "error", "note",
+                        "playlist", "thumbnail")
+
+
+def clean_settings(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        return {}
+    clean: dict[str, Any] = {}
+    for key, value in data.items():
+        kind = _SETTING_TYPES.get(key)
+        if kind == "str":
+            ok = isinstance(value, str)
+        elif kind == "bool":
+            ok = isinstance(value, bool)
+        elif kind == "int":
+            ok = isinstance(value, int) and not isinstance(value, bool) and abs(value) < 2 ** 31
+        elif kind == "float":
+            ok = (isinstance(value, (int, float)) and not isinstance(value, bool)
+                  and math.isfinite(value))
+        else:
+            ok = True           # not read by the app; kept as it was
+        if ok:
+            clean[key] = value
+    return clean
+
+
+def clean_history(data: Any) -> list[dict[str, Any]]:
+    """Keep the entries that are records, with their text fields as text."""
+    if not isinstance(data, list):
+        return []
+    entries = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        for field in _HISTORY_TEXT_FIELDS:
+            value = entry.get(field)
+            if value is None:
+                entry.pop(field, None)
+            elif not isinstance(value, str):
+                entry[field] = str(value)
+        entries.append(entry)
+    return entries
 
 
 def parse_urls(text: str) -> list[str]:
@@ -1182,6 +1247,9 @@ class MainWindow(QMainWindow):
         worker.finished_ok.connect(self._search_finished)
         worker.failed.connect(self._search_failed)
         worker.finished.connect(worker.deleteLater)
+        # Held until it finishes: a second search replaces _search_worker, and
+        # dropping a running QThread aborts the process.
+        worker_threads.track(worker)
         self._search_worker = worker
         worker.start()
 
@@ -2381,6 +2449,7 @@ class MainWindow(QMainWindow):
         worker.progressed.connect(self.status_label.setText)
         worker.finished_ok.connect(self._playlists_expanded)
         worker.finished.connect(worker.deleteLater)
+        worker_threads.track(worker, worker.cancel.set)
         self._playlist_worker = worker
         self.start_btn.setEnabled(False)
         self.retry_btn.setEnabled(False)
@@ -2600,7 +2669,10 @@ class MainWindow(QMainWindow):
         dialog.setAutoReset(False)
         dialog.setMinimumDuration(0)
         dialog.setValue(0)
-        fetcher = FFmpegFetcher(self)
+        # No Qt parent: window teardown must never destroy it mid-download.
+        fetcher = FFmpegFetcher()
+        worker_threads.track(fetcher, fetcher.cancel.set)
+        fetcher.finished.connect(fetcher.deleteLater)
         dialog.canceled.connect(fetcher.cancel.set)
         fetcher.progressed.connect(self._ffmpeg_progress)
         fetcher.succeeded.connect(self._ffmpeg_done)
@@ -2655,9 +2727,10 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------- persistence
     def _load_settings(self) -> dict[str, Any]:
         try:
-            return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             return {}
+        return clean_settings(data)
 
     def _save_settings(self) -> None:
         data = {
@@ -2692,9 +2765,9 @@ class MainWindow(QMainWindow):
     def _load_history(self) -> list[dict[str, Any]]:
         try:
             data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
-            return data[-HISTORY_LIMIT:] if isinstance(data, list) else []
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             return []
+        return clean_history(data)[-HISTORY_LIMIT:]
 
     def _reindex_history(self) -> None:
         """Rebuild the (url, status) -> position map used to update entries.
@@ -2900,14 +2973,17 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.StandardButton.Yes
 
     def _shutdown(self) -> None:
-        if self._playlist_worker is not None:
-            self._playlist_worker.cancel.set()
-            self._playlist_worker.wait(3000)
         if self.manager.active:
             self.manager.cancel()
         if self._player is not None:
             self._player.shutdown()
             self._player.close()
+        # Every worker (search, playlist, FFmpeg, the player's resolvers and
+        # conversion) is asked to stop and shares one time budget. One still
+        # stuck in a network call is left running; main() then exits without
+        # destroying it, which would otherwise abort the process.
+        if not worker_threads.stop_all(3000):
+            self.logger.warning("Exiting with %d worker(s) still busy", len(worker_threads.running()))
         self._save_settings()
         self._write_history()
         if self.tray:
@@ -2975,7 +3051,15 @@ def main() -> None:
     # Media files handed to the exe ("Open with", or dropped on its icon) go
     # straight to the player.
     window.play([MainWindow._file_item(arg, "") for arg in sys.argv[1:]])
-    sys.exit(app.exec())
+    code = app.exec()
+    if worker_threads.running() or window.manager.active:
+        # Settings and history are saved by now. Tearing Qt down would destroy
+        # a QThread that is still running (a hard abort), and the interpreter
+        # would wait on a download thread blocked in a socket read. Leave at
+        # once instead.
+        logging.shutdown()
+        os._exit(code)
+    sys.exit(code)
 
 
 if __name__ == "__main__":

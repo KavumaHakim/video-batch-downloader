@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 from downloader import best_thumbnail, yt_dlp
 from transcode import Transcoder, codec_label, video_codec
 from media_files import MEDIA_FILTER, PlayItem
+import worker_threads
 
 # The video and the separate audio of a stream are two players. A small drift
 # is eased out by playing the sound a touch faster or slower, which cannot be
@@ -923,6 +924,7 @@ class PlayerWindow(QWidget):
         resolver.failed.connect(self._stream_failed)
         resolver.finished.connect(lambda r=resolver: self._resolvers.discard(r))
         resolver.finished.connect(resolver.deleteLater)
+        worker_threads.track(resolver)
         self._resolvers.add(resolver)
         resolver.start()
 
@@ -1100,12 +1102,15 @@ class PlayerWindow(QWidget):
             self.companion.setPlaybackRate(self.player.playbackRate())
 
     def shutdown(self) -> None:
+        """Stop playback and any conversion.
+
+        The worker threads are registered with worker_threads, so
+        MainWindow._shutdown waits for them, and main() exits safely if a
+        stream resolve is still stuck in the network.
+        """
         self.stop()
         if self._transcoder is not None and self._transcoder.isRunning():
             self._transcoder.cancel()
-            self._transcoder.wait(5000)
-        for resolver in list(self._resolvers):
-            resolver.wait(2000)
 
     # ---------------------------------------------------------- feedback
     def _status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
@@ -1198,6 +1203,7 @@ class PlayerWindow(QWidget):
         transcoder.done.connect(self._conversion_done)
         transcoder.failed.connect(self._conversion_failed)
         transcoder.finished.connect(transcoder.deleteLater)
+        worker_threads.track(transcoder, transcoder.cancel)
         self._transcoder = transcoder
         transcoder.start()
         self.stack.setCurrentWidget(self.art)
@@ -1406,6 +1412,8 @@ class PlayerWindow(QWidget):
         fetcher = RadioFetcher(self._radio_token, vid, self.logger)
         fetcher.found.connect(lambda token, entries, it=item: self._radio_found(token, entries, it))
         fetcher.finished.connect(lambda f=fetcher: self._resolvers.discard(f))
+        fetcher.finished.connect(fetcher.deleteLater)
+        worker_threads.track(fetcher)
         self._resolvers.add(fetcher)
         fetcher.start()
 
