@@ -36,10 +36,14 @@ from downloader import (
     DownloadConfig, DownloadJob, DownloadManager, PlaylistEntry, clean_error, expand_playlist,
     drop_unresolvable_path_entries, find_ffmpeg, is_search_query, looks_like_playlist, subtitle_languages, yt_dlp,
 )
+import app_update
+import fallback
 import ffmpeg_setup
 import worker_threads
+import ytdlp_update
 from media_files import PlayItem, is_playable
 from search import MAX_RESULTS, SEARCH_SITES, SearchResult, format_duration, format_views, search_videos
+from version import APP_VERSION
 from spotify import DEFAULT_MATCH_SOURCE, MATCH_SOURCES, SpotifyError, looks_like_spotify, spotify_tracks
 
 
@@ -585,6 +589,60 @@ class FFmpegFetcher(QThread):
             self.succeeded.emit(str(path))
 
 
+class YtdlpUpdater(QThread):
+    """Looks for a newer yt-dlp on PyPI and unpacks it for the next launch."""
+
+    installed = Signal(str)     # version, or "" when already current
+    failed = Signal(str)
+
+    def __init__(self, force: bool = False, max_age: float | None = None) -> None:
+        super().__init__()
+        self.force, self.max_age = force, max_age
+
+    def run(self) -> None:
+        try:
+            self.installed.emit(ytdlp_update.check_and_install(self.force, self.max_age))
+        except Exception as exc:
+            self.failed.emit(str(exc) or exc.__class__.__name__)
+
+
+class AppUpdateChecker(QThread):
+    """Asks GitHub whether a newer release of the app is out."""
+
+    found = Signal(object)      # app_update.Release, or None when up to date
+    failed = Signal(str)
+
+    def run(self) -> None:
+        try:
+            self.found.emit(app_update.check())
+        except Exception as exc:
+            self.failed.emit(str(exc) or exc.__class__.__name__)
+
+
+class AppUpdateDownloader(QThread):
+    """Downloads and verifies a release's installer or exe."""
+
+    progressed = Signal(int, int)
+    succeeded = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, asset: app_update.Asset) -> None:
+        super().__init__()
+        self.asset = asset
+        self.cancel = threading.Event()
+
+    def run(self) -> None:
+        try:
+            path = app_update.download(self.asset, lambda done, total: self.progressed.emit(done, total),
+                                       self.cancel)
+        except app_update.Cancelled:
+            self.failed.emit("")
+        except Exception as exc:
+            self.failed.emit(str(exc) or exc.__class__.__name__)
+        else:
+            self.succeeded.emit(str(path))
+
+
 class JobCardDelegate(QStyledItemDelegate):
     """Draws a download as a card.
 
@@ -837,6 +895,9 @@ class MainWindow(QMainWindow):
         log_thread_exceptions(self.logger)
         self.events: Queue[dict[str, Any]] = Queue()
         self.manager = DownloadManager(self.events, self.logger)
+        # From a worker thread: queue it, the GUI thread picks it up.
+        self.manager.on_engine_failure = lambda message: self.events.put(
+            {"type": "engine_failure", "error": message})
         self.jobs: list[DownloadJob] = []
         self.jobs_by_id: dict[int, DownloadJob] = {}
         self._card_rows: dict[int, int] = {}      # job id -> row in the card list
@@ -854,6 +915,10 @@ class MainWindow(QMainWindow):
         self.tray: QSystemTrayIcon | None = None
         self._ffmpeg_fetcher: FFmpegFetcher | None = None
         self._ffmpeg_dialog: QProgressDialog | None = None
+        self._ytdlp_updater: YtdlpUpdater | None = None
+        self._app_checker: AppUpdateChecker | None = None
+        self._app_downloader: AppUpdateDownloader | None = None
+        self._app_dialog: QProgressDialog | None = None
         self.search_results: list[SearchResult] = []
         self._search_worker: SearchWorker | None = None
         self._search_generation = 0
@@ -873,6 +938,8 @@ class MainWindow(QMainWindow):
         self._build_tray()
         self._check_tools()
         self._render_history()
+        # Out of the way of the first paint; both checks are cheap and quiet.
+        QTimer.singleShot(4000, self._startup_update_checks)
 
         self._reload_timer = QTimer(self)
         self._reload_timer.setSingleShot(True)
@@ -1633,6 +1700,8 @@ class MainWindow(QMainWindow):
         sg.setColumnStretch(3, 1)
         layout.addWidget(subs)
 
+        layout.addWidget(self._build_updates_group())
+
         note = QLabel("Video quality is a maximum height; lower-resolution sources are never upscaled. "
                       "Audio formats download the best available audio stream and convert it with FFmpeg "
                       "(FLAC and WAV are lossless, so bitrate does not apply). "
@@ -1649,6 +1718,210 @@ class MainWindow(QMainWindow):
         self._spotify_changed()
         self._playlists_changed()
         return page
+
+    def _build_updates_group(self) -> QGroupBox:
+        box = QGroupBox("Updates")
+        grid = QGridLayout(box)
+        grid.setHorizontalSpacing(12)
+        self.versions_label = QLabel()
+        self.versions_label.setWordWrap(True)
+        self.versions_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        grid.addWidget(self.versions_label, 0, 0, 1, 2)
+
+        self.ytdlp_auto_check = QCheckBox("Keep yt-dlp up to date (checks PyPI once a day, and again "
+                                          "soon after a download fails)")
+        self.ytdlp_auto_check.setChecked(bool(self.settings.get("auto_update_ytdlp", True)))
+        self.ytdlp_update_btn = QPushButton("Update yt-dlp now")
+        self.ytdlp_update_btn.clicked.connect(lambda: self._start_ytdlp_update(force=True, manual=True))
+        grid.addWidget(self.ytdlp_auto_check, 1, 0)
+        grid.addWidget(self.ytdlp_update_btn, 1, 1)
+
+        self.app_update_check = QCheckBox("Check GitHub for new versions of this app at startup")
+        self.app_update_check.setChecked(bool(self.settings.get("check_app_updates", True)))
+        self.app_update_btn = QPushButton("Check for app updates")
+        self.app_update_btn.clicked.connect(lambda: self._check_app_update(manual=True))
+        grid.addWidget(self.app_update_check, 2, 0)
+        grid.addWidget(self.app_update_btn, 2, 1)
+
+        self.updates_status = QLabel()
+        self.updates_status.setObjectName("muted")
+        self.updates_status.setWordWrap(True)
+        grid.addWidget(self.updates_status, 3, 0, 1, 2)
+        grid.setColumnStretch(0, 1)
+        self._show_versions()
+        return box
+
+    def _show_versions(self) -> None:
+        if not hasattr(self, "versions_label"):
+            return
+        ytdlp = ytdlp_update.active_version or "not loaded"
+        where = {"updated": "downloaded update", "bundled": "came with the app"}.get(
+            ytdlp_update.active_source, "")
+        backup = (f"pytubefix {fallback.pytubefix.__version__}" if fallback.available()
+                  else f"unavailable ({fallback.PYTUBEFIX_IMPORT_ERROR})")
+        self.versions_label.setText(
+            f"App {APP_VERSION}  ·  yt-dlp {ytdlp}{f' ({where})' if where else ''}  ·  "
+            f"backup downloader for YouTube: {backup}")
+
+    # ------------------------------------------------------------ updates
+    def _startup_update_checks(self) -> None:
+        threading.Thread(target=app_update.clean_leftovers, daemon=True).start()
+        if ytdlp_update.activation_error:
+            self.updates_status.setText(
+                "The downloaded yt-dlp would not load, so the one that came with the app is in use: "
+                + ytdlp_update.activation_error)
+        if self.ytdlp_auto_check.isChecked():
+            self._start_ytdlp_update()
+        last = float(self.settings.get("last_app_update_check", 0) or 0)
+        if self.app_update_check.isChecked() and app_update.due(last):
+            self._check_app_update(manual=False)
+
+    def _start_ytdlp_update(self, force: bool = False, manual: bool = False,
+                            max_age: float | None = None) -> None:
+        if self._ytdlp_updater is not None:
+            return
+        if not force and not ytdlp_update.due(max_age=max_age):
+            return
+        worker = YtdlpUpdater(force, max_age)
+        worker_threads.track(worker)
+        worker.finished.connect(worker.deleteLater)
+        worker.installed.connect(lambda version: self._ytdlp_updated(version, manual))
+        worker.failed.connect(lambda error: self._ytdlp_update_failed(error, manual))
+        worker.finished.connect(self._ytdlp_update_finished)
+        self._ytdlp_updater = worker
+        self.ytdlp_update_btn.setEnabled(False)
+        if manual:
+            self.updates_status.setText("Checking PyPI for a newer yt-dlp…")
+        worker.start()
+
+    def _ytdlp_update_finished(self) -> None:
+        self._ytdlp_updater = None
+        self.ytdlp_update_btn.setEnabled(True)
+
+    def _ytdlp_updated(self, version: str, manual: bool) -> None:
+        if not version:
+            if manual:
+                waiting = ytdlp_update.pending_version()
+                self.updates_status.setText(
+                    f"yt-dlp {waiting} is already downloaded. Restart the app to start using it."
+                    if waiting else f"yt-dlp {ytdlp_update.active_version} is the newest.")
+            return
+        message = f"yt-dlp {version} was downloaded. Restart the app to start using it."
+        self.updates_status.setText(message)
+        self.tool_label.setText(message)
+        self.tool_label.setToolTip("")
+        self.tool_label.setStyleSheet(f"color: {STATUS_COLORS['Completed']}")
+        self.tool_label.setVisible(True)
+
+    def _ytdlp_update_failed(self, error: str, manual: bool) -> None:
+        self.logger.warning("yt-dlp update check failed: %s", error)
+        if manual:
+            self.updates_status.setText(f"Could not update yt-dlp: {error}")
+
+    def _check_app_update(self, manual: bool) -> None:
+        if self._app_checker is not None or self._app_downloader is not None:
+            return
+        checker = AppUpdateChecker()
+        worker_threads.track(checker)
+        checker.finished.connect(checker.deleteLater)
+        checker.found.connect(lambda release: self._app_update_found(release, manual))
+        checker.failed.connect(lambda error: self._app_update_failed(error, manual))
+        checker.finished.connect(lambda: setattr(self, "_app_checker", None))
+        checker.finished.connect(lambda: self.app_update_btn.setEnabled(True))
+        self._app_checker = checker
+        self.app_update_btn.setEnabled(False)
+        if manual:
+            self.updates_status.setText("Checking GitHub for a new release…")
+        checker.start()
+
+    def _app_update_failed(self, error: str, manual: bool) -> None:
+        self.logger.warning("App update check failed: %s", error)
+        if manual:
+            self.updates_status.setText(f"Could not reach GitHub: {error}")
+
+    def _app_update_found(self, release: app_update.Release | None, manual: bool) -> None:
+        self.settings["last_app_update_check"] = datetime.datetime.now().timestamp()
+        if release is None:
+            if manual:
+                self.updates_status.setText(f"Version {APP_VERSION} is the newest release.")
+            return
+        if not manual and self.settings.get("skipped_app_version") == release.version:
+            return
+        self.updates_status.setText(f"Version {release.version} is available.")
+        notes = release.notes.strip()
+        if len(notes) > 1200:
+            notes = notes[:1200].rsplit("\n", 1)[0] + "\n…"
+        box = QMessageBox(self)
+        box.setWindowTitle("Update available")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"<b>{release.title}</b><br>You have version {APP_VERSION}; "
+                    f"version {release.version} is out.")
+        box.setInformativeText(notes or "")
+        install = None
+        if release.asset is not None:
+            size = f" ({release.asset.size / 1_048_576:.0f} MB)" if release.asset.size else ""
+            install = box.addButton(f"Download and install{size}", QMessageBox.ButtonRole.AcceptRole)
+        page = box.addButton("Open release page", QMessageBox.ButtonRole.HelpRole)
+        skip = box.addButton("Skip this version", QMessageBox.ButtonRole.DestructiveRole) if not manual else None
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if install is not None and clicked is install:
+            self._download_app_update(release)
+        elif clicked is page:
+            QDesktopServices.openUrl(QUrl(release.page))
+        elif skip is not None and clicked is skip:
+            self.settings["skipped_app_version"] = release.version
+
+    def _download_app_update(self, release: app_update.Release) -> None:
+        if release.asset is None or self._app_downloader is not None:
+            return
+        dialog = QProgressDialog(f"Downloading version {release.version}…", "Cancel", 0, 100, self)
+        dialog.setWindowTitle("Update")
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.setMinimumDuration(0)
+        dialog.setValue(0)
+        worker = AppUpdateDownloader(release.asset)
+        worker_threads.track(worker, worker.cancel.set)
+        worker.finished.connect(worker.deleteLater)
+        dialog.canceled.connect(worker.cancel.set)
+        worker.progressed.connect(
+            lambda done, total: dialog.setValue(int(done * 100 / total)) if total else None)
+        worker.succeeded.connect(lambda path: self._install_app_update(path, release))
+        worker.failed.connect(self._app_download_failed)
+        worker.finished.connect(lambda: setattr(self, "_app_downloader", None))
+        worker.finished.connect(dialog.close)
+        self._app_downloader, self._app_dialog = worker, dialog
+        worker.start()
+
+    def _app_download_failed(self, error: str) -> None:
+        if not error:
+            self.updates_status.setText("Update download cancelled.")
+            return
+        self.logger.error("App update download failed: %s", error)
+        self.updates_status.setText(f"Update failed: {error}")
+        QMessageBox.warning(self, "Update failed", error)
+
+    def _install_app_update(self, path: str, release: app_update.Release) -> None:
+        if self.manager.active and QMessageBox.question(
+            self, "Install update",
+            f"Version {release.version} is ready. Installing it closes the app, which stops the "
+            "downloads that are running (they can be retried afterwards). Install now?",
+        ) != QMessageBox.StandardButton.Yes:
+            self.updates_status.setText(
+                f"Version {release.version} was downloaded but not installed. Check again to install it.")
+            return
+        self.logger.info("Installing version %s from %s", release.version, path)
+        try:
+            app_update.install(Path(path))
+        except Exception as exc:
+            self.logger.exception("Could not start the update")
+            QMessageBox.warning(self, "Update failed", f"Could not start the new version: {exc}")
+            return
+        self._exiting = True
+        self._shutdown()
+        QApplication.instance().quit()
 
     @staticmethod
     def _scrollable(page: QWidget) -> QWidget:
@@ -2559,6 +2832,11 @@ class MainWindow(QMainWindow):
 
     def _handle_event(self, event: dict[str, Any]) -> None:
         kind = event["type"]
+        if kind == "engine_failure":
+            # yt-dlp gave up on a link. A fix may already be out.
+            if self.ytdlp_auto_check.isChecked():
+                self._start_ytdlp_update(max_age=ytdlp_update.RETRY_AFTER_FAILURE)
+            return
         if kind == "batch_complete":
             self.cancel_btn.setEnabled(False)
             self._submitted.clear()
@@ -2756,6 +3034,10 @@ class MainWindow(QMainWindow):
             "ffmpeg_path": self.ffmpeg_edit.text(),
             "search_limit": self.search_limit.value(),
             "player_volume": self._player_volume,
+            "auto_update_ytdlp": self.ytdlp_auto_check.isChecked(),
+            "check_app_updates": self.app_update_check.isChecked(),
+            "last_app_update_check": self.settings.get("last_app_update_check", 0),
+            "skipped_app_version": self.settings.get("skipped_app_version", ""),
         }
         try:
             SETTINGS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")

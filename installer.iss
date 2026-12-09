@@ -64,6 +64,9 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+; The app updates itself by running a newer setup with /SILENT; start it
+; again once that is done.
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: WizardSilent
 
 [UninstallDelete]
 ; Files the app creates next to itself. Downloads are not touched: they go to
@@ -71,4 +74,6 @@ Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppN
 Type: filesandordirs; Name: "{app}\ffmpeg"
 Type: files; Name: "{app}\download.log"
 Type: files; Name: "{app}\settings.json"
+Type: filesandordirs; Name: "{app}\yt-dlp"
+Type: files; Name: "{app}\{#AppExe}.old"
 Type: files; Name: "{app}\download_history.json"

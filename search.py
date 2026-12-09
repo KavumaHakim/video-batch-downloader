@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 try:
-    import yt_dlp
+    import ytdlp_update
+
+    yt_dlp = ytdlp_update.import_yt_dlp()   # the same copy downloader.py uses
 except Exception:
     yt_dlp = None  # type: ignore[assignment]
 

@@ -2,7 +2,7 @@
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 block_cipher = None
 
@@ -10,7 +10,9 @@ a = Analysis(
     ["app.py"],
     pathex=["."],
     binaries=[],
-    datas=[("assets", "assets")],
+    # pytubefix (the backup YouTube downloader) runs JavaScript files that ship
+    # beside its modules.
+    datas=[("assets", "assets")] + collect_data_files("pytubefix"),
     # yt-dlp resolves extractors lazily by name, so PyInstaller can't see them statically.
     hiddenimports=collect_submodules("yt_dlp"),
     hookspath=[],
@@ -46,6 +48,12 @@ for name in _ssl_names:
     candidate = _py_dlls / name
     if candidate.is_file():
         a.binaries.append((name, str(candidate), "BINARY"))
+
+# pytubefix depends on nodejs-wheel, a 90 MB copy of Node.js. The backup
+# downloader tries clients that need no Node first, and uses a Node already
+# installed on the PC for the rest, so leave the bundled one out.
+a.binaries = [b for b in a.binaries if "nodejs_wheel" not in b[0].replace("\\", "/")]
+a.datas = [d for d in a.datas if "nodejs_wheel" not in d[0].replace("\\", "/")]
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 

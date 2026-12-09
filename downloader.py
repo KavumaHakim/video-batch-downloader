@@ -14,9 +14,15 @@ from pathlib import Path
 from queue import Queue
 from typing import Any, Callable, Iterable, Optional
 
+import fallback
+
 YT_DLP_IMPORT_ERROR = ""
 try:
-    import yt_dlp
+    import ytdlp_update
+
+    # A yt-dlp downloaded since the app was built comes first; the bundled one
+    # is the fallback. See ytdlp_update.py.
+    yt_dlp = ytdlp_update.import_yt_dlp()
 except Exception as _exc:  # The GUI shows the reason instead of a bare "missing".
     yt_dlp = None  # type: ignore[assignment]
     YT_DLP_IMPORT_ERROR = f"{_exc.__class__.__name__}: {_exc}"
@@ -69,6 +75,7 @@ DEFAULT_SUBTITLE_LANGS = "en"
 SUBTITLE_TROUBLE = re.compile(r"subtitle|caption|\.srt|\.vtt", re.IGNORECASE)
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 NOTE_NO_SUBTITLES = "Subtitles were unavailable - downloaded without them"
+NOTE_BACKUP = "yt-dlp failed, so the backup downloader (pytubefix) fetched this"
 # Smallest gap between progress updates sent to the GUI, per job.
 PROGRESS_INTERVAL = 0.15
 
@@ -237,8 +244,20 @@ def expand_playlist(
     }
     if limit > 0:
         options["playlistend"] = limit
-    with yt_dlp.YoutubeDL(options) as ydl:
-        info = ydl.extract_info(url, download=False)
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        if not (fallback.available() and fallback.is_youtube_playlist(url)):
+            raise
+        logger.warning("yt-dlp could not read %s, trying %s: %s", url, fallback.NAME, clean_error(exc))
+        try:
+            title, found = fallback.expand_playlist(url, limit)
+        except Exception as backup_exc:
+            raise RuntimeError(f"{clean_error(exc)} (backup: {backup_exc})") from exc
+        return [PlaylistEntry(url=video_url, title=video_title, playlist_title=title,
+                              playlist_url=url, playlist_index=index)
+                for index, (video_url, video_title) in enumerate(found, 1)]
     if not info or info.get("_type") != "playlist":
         return []
 
@@ -284,6 +303,9 @@ class DownloadManager:
         # so the pause it earns applies to every worker.
         self._cooldown_lock = threading.Lock()
         self._cooldown_until = 0.0
+        # Called from a worker thread when yt-dlp itself fails on a link, so
+        # the app can look for a newer yt-dlp.
+        self.on_engine_failure: Optional[Callable[[str], None]] = None
 
     @property
     def active(self) -> bool:
@@ -403,6 +425,19 @@ class DownloadManager:
             if not message:
                 return                       # finished; _run_once set the status
             if round_index >= rounds or not RATE_LIMITED.search(message):
+                if self.on_engine_failure is not None and not RATE_LIMITED.search(message):
+                    try:
+                        self.on_engine_failure(message)
+                    except Exception:
+                        self.logger.exception("Engine failure callback raised")
+                backup = self._run_backup(job, config, message)
+                if backup is None:
+                    self._status(job, "Cancelled")
+                    return
+                if backup:
+                    message = backup
+                else:
+                    return                   # the backup finished the job
                 job.error = message
                 self._status(job, "Failed", error=message)
                 self.logger.error("Failed: %s | %s", job.url, message)
@@ -412,6 +447,59 @@ class DownloadManager:
             self._start_cooldown(pause)
             self.logger.warning("Throttled on %s; holding the batch %.0fs before trying again: %s",
                                 job.url, pause, message)
+
+    def _run_backup(self, job: DownloadJob, config: DownloadConfig, ytdlp_error: str) -> Optional[str]:
+        """Try the job again with pytubefix after yt-dlp gave up on it.
+
+        Same contract as _run_once: "" when the job finished, None when the
+        batch was cancelled, or the error to report (yt-dlp's, with the
+        backup's appended).
+        """
+        if not fallback.available() or not fallback.handles(job.url) or self.cancel_event.is_set():
+            return ytdlp_error
+        self.logger.warning("yt-dlp failed on %s, trying %s: %s", job.url, fallback.NAME, ytdlp_error)
+        self._status(job, "Downloading")
+        state: dict[str, Any] = {}
+
+        def on_title(title: str, thumbnail: str) -> None:
+            if not job.title:
+                job.title = title
+            if not job.thumbnail and thumbnail:
+                job.thumbnail = thumbnail
+            self._emit({"type": "metadata", "job_id": job.job_id, "title": job.title,
+                        "thumbnail": job.thumbnail})
+
+        hook = self._progress_hook(job, state)
+
+        def on_progress(done: int, total: Optional[int]) -> None:
+            hook({"status": "downloading", "downloaded_bytes": done, "total_bytes": total})
+
+        try:
+            outcome, path = fallback.download(
+                job.url, self._job_dir(job, config),
+                audio_format=config.audio_format, audio_quality=config.audio_quality,
+                quality=config.quality, video_codec=config.video_codec,
+                skip_existing=config.skip_existing, ffmpeg=find_ffmpeg(config.ffmpeg_path),
+                cancel=self.cancel_event, on_title=on_title, on_progress=on_progress,
+                logger=self.logger,
+            )
+        except fallback.Cancelled:
+            return None
+        except Exception as exc:
+            if self.cancel_event.is_set():
+                return None
+            self.logger.error("%s also failed on %s: %s", fallback.NAME, job.url, exc)
+            return f"{ytdlp_error}  (backup downloader: {clean_error(exc) or exc.__class__.__name__})"
+        job.output_path = str(path)
+        if outcome == "skipped":
+            self._status(job, "Skipped")
+            self.logger.info("Skipped existing file: %s", job.url)
+            return ""
+        job.note = NOTE_BACKUP + (" (no subtitles)" if config.wants_subtitles else "")
+        job.progress = 1.0
+        self._status(job, "Completed")
+        self.logger.info("Completed with %s: %s | %s", fallback.NAME, job.url, job.output_path)
+        return ""
 
     def _run_once(self, job: DownloadJob, config: DownloadConfig) -> Optional[str]:
         """One go at the job, subtitle fallback included.
