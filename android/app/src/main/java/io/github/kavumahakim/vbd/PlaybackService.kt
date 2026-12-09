@@ -313,9 +313,8 @@ class PlaybackService : MediaSessionService() {
         if (player.mediaItemCount == 0) return
         relinked.retainAll(setOfNotNull(player.currentMediaItem?.let { Streams.pageUrlOf(it.mediaId) }))
         val start = player.currentMediaItemIndex
-        for (i in start..minOf(start + 2, player.mediaItemCount - 1)) {
-            Streams.pageUrlOf(player.getMediaItemAt(i).mediaId)?.let(Streams::prefetch)
-        }
+        Streams.prefetch((start..minOf(start + 2, player.mediaItemCount - 1))
+            .mapNotNull { Streams.pageUrlOf(player.getMediaItemAt(it).mediaId) })
     }
 
     /**

@@ -18,6 +18,12 @@ object Ytdlp {
     val AUDIO_FORMATS = listOf("mp3", "m4a", "opus", "flac", "wav")
     val LOSSLESS_AUDIO = setOf("flac", "wav")
     val AUDIO_QUALITIES = listOf("128", "192", "256", "320")
+    /** Audio formats that can carry a cover picture. WAV has no place for one. */
+    val ART_FORMATS = setOf("mp3", "m4a", "flac", "opus")
+    /** Centre-crops the thumbnail to a square while it is converted to JPEG. */
+    const val SQUARE_COVER = "ThumbnailsConvertor+FFmpeg_o:-c:v mjpeg -qmin 1 -q:v 2 " +
+        "-vf crop=\"'if(gt(ih,iw),iw,ih)':'if(gt(iw,ih),ih,iw)'\""
+    val ART_TROUBLE = Regex("thumbnail|EmbedThumbnail|mutagen|AtomicParsley", RegexOption.IGNORE_CASE)
 
     /** yt-dlp search prefixes, used by the Search tab and for Spotify matches. */
     val SEARCH_SITES = listOf(

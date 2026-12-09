@@ -40,7 +40,7 @@ object Playlists {
     private fun flatInfo(url: String, limit: Int): JSONObject {
         val request = YoutubeDLRequest(url).addOption("--flat-playlist").addOption("-J")
         if (limit > 0) request.addOption("--playlist-end", limit)
-        val out = YoutubeDL.getInstance().execute(request).out
+        val out = Engine.usingYtdlp { YoutubeDL.getInstance().execute(request) }.out
         return JSONObject(out.trim().lines().last { it.startsWith("{") })
     }
 }

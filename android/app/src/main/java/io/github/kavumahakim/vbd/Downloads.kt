@@ -82,6 +82,8 @@ object Downloads {
         "[VideoConvertor]", "[Metadata]", "[SubtitlesConvertor]",
     )
     private const val NOTE_NO_SUBTITLES = "Subtitles were unavailable — downloaded without them"
+    private const val NOTE_NO_ART = "The album art could not be added — saved without it"
+    private const val NOTE_BACKUP = "yt-dlp failed, so the backup downloader (${Backup.NAME}) fetched this"
     private val RATE_LIMIT_BACKOFF_S = listOf(20L, 60L)
 
     fun init(context: Context) {
@@ -197,16 +199,20 @@ object Downloads {
         val job = job(id) ?: return
         val workDir = File(app.cacheDir, "work/$id").apply { deleteRecursively(); mkdirs() }
         var withSubs = job.settings.subtitles && !job.settings.audioOnly
+        var withArt = job.settings.audioOnly && job.settings.albumArt && job.settings.audioFormat in Ytdlp.ART_FORMATS
         var rateLimitHits = 0
+        var retriedAfterUpdate = false
         var note = ""
         try {
             Engine.await()
             while (true) {
                 if (id in cancelled) return
-                val request = buildRequest(job, workDir, withSubs)
+                val request = buildRequest(job, workDir, withSubs, withArt)
                 try {
-                    val response = YoutubeDL.getInstance().execute(request, id.toString()) { progress, eta, line ->
-                        onProgress(id, progress, eta, line)
+                    val response = Engine.usingYtdlp {
+                        YoutubeDL.getInstance().execute(request, id.toString()) { progress, eta, line ->
+                            onProgress(id, progress, eta, line)
+                        }
                     }
                     finish(job, workDir, response.out, note)
                     return
@@ -223,6 +229,12 @@ object Downloads {
                             note = NOTE_NO_SUBTITLES
                             workDir.listFiles()?.forEach { it.deleteRecursively() }
                         }
+                        // Nor may a cover that will not embed.
+                        withArt && Ytdlp.ART_TROUBLE.containsMatchIn(message) -> {
+                            withArt = false
+                            note = NOTE_NO_ART
+                            workDir.listFiles()?.forEach { it.deleteRecursively() }
+                        }
                         Ytdlp.RATE_LIMITED.containsMatchIn(message) && rateLimitHits < RATE_LIMIT_BACKOFF_S.size -> {
                             val wait = RATE_LIMIT_BACKOFF_S[rateLimitHits++]
                             setStatus(id, JobStatus.Waiting)
@@ -230,8 +242,21 @@ object Downloads {
                             setStatus(id, JobStatus.Starting)
                         }
                         else -> {
-                            update(id) { it.copy(status = JobStatus.Failed, error = message) }
-                            return
+                            // yt-dlp gave up. A newer yt-dlp may already be out, so look for one
+                            // in the background while the backup engine has a go.
+                            val updating = if (Ytdlp.RATE_LIMITED.containsMatchIn(message)) null
+                                           else Engine.updateAfterFailure(app)
+                            workDir.listFiles()?.forEach { it.deleteRecursively() }
+                            val backupError = runBackup(job, workDir, message) ?: return
+                            if (id in cancelled) return
+                            if (!retriedAfterUpdate && updating != null && updating.await()) {
+                                retriedAfterUpdate = true
+                                workDir.listFiles()?.forEach { it.deleteRecursively() }
+                                update(id) { it.copy(status = JobStatus.Starting, progress = 0f, note = "") }
+                            } else {
+                                update(id) { it.copy(status = JobStatus.Failed, error = backupError) }
+                                return
+                            }
                         }
                     }
                 }
@@ -246,7 +271,53 @@ object Downloads {
         }
     }
 
-    private fun buildRequest(job: DownloadJob, workDir: File, withSubs: Boolean): YoutubeDLRequest {
+    /**
+     * Try the job with the backup engine after yt-dlp failed. Returns null when
+     * it finished the job (or was cancelled), else the message to show:
+     * yt-dlp's, with the backup's reason added.
+     */
+    private fun runBackup(job: DownloadJob, workDir: File, ytdlpError: String): String? {
+        if (!Backup.handles(job.url)) return ytdlpError
+        setStatus(job.id, JobStatus.Starting)
+        val s = job.settings
+        val archive = archiveFile(s)
+        return try {
+            val result = Backup.download(
+                app, job.url, s, workDir,
+                alreadyHave = { videoId ->
+                    s.skipExisting && archive.isFile && archive.useLines { lines -> lines.any { it.trim() == "youtube $videoId" } }
+                },
+                onTitle = { title, thumb ->
+                    update(job.id) { it.copy(title = it.title.ifBlank { title }, thumbnail = it.thumbnail.ifBlank { thumb }) }
+                },
+                progress = { fraction, speed ->
+                    update(job.id) { j ->
+                        if (j.status.finished || job.id in cancelled) j
+                        else if (fraction >= 1f) j.copy(status = JobStatus.Processing, progress = 1f, speed = "", etaSeconds = -1)
+                        else j.copy(status = JobStatus.Downloading, progress = if (fraction >= 0) fraction else j.progress,
+                                    speed = speed, etaSeconds = -1)
+                    }
+                },
+                isCancelled = { job.id in cancelled },
+            )
+            when {
+                job.id in cancelled -> null
+                result.skipped -> { update(job.id) { it.copy(status = JobStatus.Skipped, progress = 1f) }; null }
+                else -> {
+                    if (s.skipExisting) archive.appendText("youtube ${result.videoId}\n")
+                    finish(job, workDir, "", NOTE_BACKUP)
+                    null
+                }
+            }
+        } catch (e: Backup.Cancelled) {
+            null
+        } catch (e: Exception) {
+            if (job.id in cancelled) null
+            else "$ytdlpError  (backup downloader: ${e.message ?: e.javaClass.simpleName})"
+        }
+    }
+
+    private fun buildRequest(job: DownloadJob, workDir: File, withSubs: Boolean, withArt: Boolean): YoutubeDLRequest {
         val s = job.settings
         val request = YoutubeDLRequest(job.url)
         // A post holding several clips numbers them so they do not overwrite each other.
@@ -256,14 +327,25 @@ object Downloads {
         request.addOption("--no-mtime")
         request.addOption("--retries", 5)
         request.addOption("--fragment-retries", 5)
-        // Spacing requests keeps a long batch from being throttled.
-        request.addOption("--sleep-requests", "0.75")
+        // HLS and DASH sites send many small pieces: fetch several at once.
+        request.addOption("--concurrent-fragments", 4)
+        // Spacing requests keeps a long batch from being throttled. A single link
+        // does not need it: YouTube alone makes several requests per video, so the
+        // pause added seconds before every download started.
+        if (job.playlistTitle.isNotEmpty()) request.addOption("--sleep-requests", "0.75")
         request.addOption("--embed-metadata")
         if (s.audioOnly) {
             request.addOption("-f", "ba/b")
             request.addOption("-x")
             request.addOption("--audio-format", s.audioFormat)
             if (s.audioFormat !in Ytdlp.LOSSLESS_AUDIO) request.addOption("--audio-quality", "${s.audioQuality}K")
+            if (withArt) {
+                // The video's thumbnail as the song's cover, cut to a square from the
+                // middle: YouTube Music centres the album art in a 16:9 frame.
+                request.addOption("--embed-thumbnail")
+                request.addOption("--convert-thumbnails", "jpg")
+                request.addOption("--postprocessor-args", Ytdlp.SQUARE_COVER)
+            }
         } else {
             // Always H.264 in MP4: streams are only merged, never re-encoded.
             request.addOption("-f", Ytdlp.formatFor(s.quality))

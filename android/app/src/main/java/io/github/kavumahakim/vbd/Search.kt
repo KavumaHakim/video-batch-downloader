@@ -36,13 +36,30 @@ object Search {
                 }
                 site = "ytsearch"
             }
+            if (site == "ytsearch") {
+                // NewPipe searches in-process in about a second; yt-dlp has to start
+                // Python first, which takes several on a phone. yt-dlp stays the fallback.
+                val hits = runCatching { Backup.search(q) }.getOrNull()?.takeIf { it.isNotEmpty() }
+                if (hits != null) {
+                    return@withContext hits.take(limit).map {
+                        SearchResult(
+                            title = it.name.orEmpty().ifEmpty { it.url },
+                            url = it.url,
+                            uploader = it.uploaderName.orEmpty(),
+                            duration = it.duration.takeIf { d -> d > 0 }?.toDouble(),
+                            views = it.viewCount.takeIf { v -> v >= 0 },
+                            thumbnail = it.thumbnails.minByOrNull { t -> kotlin.math.abs(t.width - 320) }?.url.orEmpty(),
+                        )
+                    }
+                }
+            }
             Engine.await()
             val request = YoutubeDLRequest("$site${limit.coerceIn(1, MAX_RESULTS)}:$q")
                 .addOption("--flat-playlist")
                 .addOption("--ignore-errors")
                 .addOption("-J")
             val out = try {
-                YoutubeDL.getInstance().execute(request).out
+                Engine.usingYtdlp { YoutubeDL.getInstance().execute(request) }.out
             } catch (e: YoutubeDLException) {
                 throw Exception(Ytdlp.cleanError(e.message.orEmpty()))
             }

@@ -23,8 +23,8 @@ android {
         applicationId = "io.github.kavumahakim.vbd"
         minSdk = 24
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.10.0"
+        versionCode = 3
+        versionName = "0.11.0"
     }
 
     // yt-dlp ships with its own Python and FFmpeg per CPU type, which makes a
@@ -62,6 +62,8 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        // NewPipeExtractor uses Java library APIs newer than Android 7 has.
+        isCoreLibraryDesugaringEnabled = true
     }
 
     buildFeatures {
@@ -88,6 +90,10 @@ dependencies {
     val ytdl = "0.18.1"
     implementation("io.github.junkfood02.youtubedl-android:library:$ytdl")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$ytdl")
+
+    // A second, independent YouTube engine, used when yt-dlp fails on a link.
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
 
     val composeBom = platform("androidx.compose:compose-bom:2025.09.00")
     implementation(composeBom)

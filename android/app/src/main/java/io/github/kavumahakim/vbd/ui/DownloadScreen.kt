@@ -230,7 +230,7 @@ fun DownloadScreen(
                     EmptyState(
                         Icons.Rounded.DownloadForOffline,
                         "Nothing in the queue",
-                        "Paste links above to play or download them, or share one to this app from YouTube, Spotify or your browser.",
+                        "Paste links above to save them as video or audio: $SITES_LINE. You can also share a link to this app from any other app.",
                     )
                 }
             } else {

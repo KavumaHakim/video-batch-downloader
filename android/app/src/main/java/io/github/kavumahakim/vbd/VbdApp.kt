@@ -10,5 +10,6 @@ class VbdApp : Application() {
         Streams.init(this)
         MusicStore.init(this)
         Engine.start(this)
+        AppUpdate.checkOnLaunch(this)
     }
 }

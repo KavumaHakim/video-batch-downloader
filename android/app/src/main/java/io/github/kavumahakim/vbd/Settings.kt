@@ -22,11 +22,21 @@ data class Settings(
     val spotifySource: String = "ytsearch",
     val searchSite: String = "ytmusic",
     val autoUpdate: Boolean = true,
+    /** Look for new releases of the app on GitHub once a day. */
+    val checkAppUpdates: Boolean = true,
     /** Streams.Quality names: what to stream on Wi-Fi and on mobile data. */
     val streamQualityWifi: String = "Normal",
     val streamQualityMobile: String = "DataSaver",
     /** When the queue runs out, keep going with songs like the last one. */
     val autoplay: Boolean = true,
+    /** Put the video's thumbnail into downloaded songs as their cover. */
+    val albumArt: Boolean = true,
+    /** "system", "light" or "dark". */
+    val themeMode: String = "system",
+    /** A ui.Accents key: "wallpaper" follows the phone's colours on Android 12+. */
+    val accent: String = "wallpaper",
+    /** Pure black backgrounds in dark mode, easier on OLED batteries. */
+    val pureBlack: Boolean = false,
 ) {
     /** One line describing what Start download will produce, e.g. "MP4 · H.264 · 1080p". */
     val summary: String
@@ -64,9 +74,14 @@ object SettingsStore {
             spotifySource = prefs.getString("spotifySource", d.spotifySource) ?: d.spotifySource,
             searchSite = prefs.getString("searchSite", d.searchSite) ?: d.searchSite,
             autoUpdate = prefs.getBoolean("autoUpdate", d.autoUpdate),
+            checkAppUpdates = prefs.getBoolean("checkAppUpdates", d.checkAppUpdates),
             streamQualityWifi = prefs.getString("streamQualityWifi", d.streamQualityWifi) ?: d.streamQualityWifi,
             streamQualityMobile = prefs.getString("streamQualityMobile", d.streamQualityMobile) ?: d.streamQualityMobile,
             autoplay = prefs.getBoolean("autoplay", d.autoplay),
+            albumArt = prefs.getBoolean("albumArt", d.albumArt),
+            themeMode = prefs.getString("themeMode", d.themeMode) ?: d.themeMode,
+            accent = prefs.getString("accent", d.accent) ?: d.accent,
+            pureBlack = prefs.getBoolean("pureBlack", d.pureBlack),
         )
     }
 
@@ -88,9 +103,14 @@ object SettingsStore {
             .putString("spotifySource", s.spotifySource)
             .putString("searchSite", s.searchSite)
             .putBoolean("autoUpdate", s.autoUpdate)
+            .putBoolean("checkAppUpdates", s.checkAppUpdates)
             .putString("streamQualityWifi", s.streamQualityWifi)
             .putString("streamQualityMobile", s.streamQualityMobile)
             .putBoolean("autoplay", s.autoplay)
+            .putBoolean("albumArt", s.albumArt)
+            .putString("themeMode", s.themeMode)
+            .putString("accent", s.accent)
+            .putBoolean("pureBlack", s.pureBlack)
             .apply()
     }
 }

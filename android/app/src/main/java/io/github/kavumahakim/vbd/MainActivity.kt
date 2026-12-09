@@ -54,7 +54,9 @@ import io.github.kavumahakim.vbd.ui.MiniPlayer
 import io.github.kavumahakim.vbd.ui.PlayerScreen
 import io.github.kavumahakim.vbd.ui.SearchScreen
 import io.github.kavumahakim.vbd.ui.SettingsScreen
+import io.github.kavumahakim.vbd.ui.UpdateDialog
 import io.github.kavumahakim.vbd.ui.VbdTheme
+import io.github.kavumahakim.vbd.ui.WelcomeDialog
 import io.github.kavumahakim.vbd.ui.rememberPlayerUi
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -138,6 +140,9 @@ private fun AppRoot(shared: MutableStateFlow<String?>, openPlayer: MutableStateF
     }
     LaunchedEffect(ui.hasMedia) { if (!ui.hasMedia && player != null) playerOpen = false }
 
+    UpdateDialog()
+    WelcomeDialog(onDownload = { tab = Tab.Downloads.ordinal; page = null })
+
     Box(Modifier.fillMaxSize()) {
         Scaffold(
             bottomBar = {
@@ -177,6 +182,7 @@ private fun AppRoot(shared: MutableStateFlow<String?>, openPlayer: MutableStateF
                         snackbar, hasMedia = ui.hasMedia,
                         onOpenSettings = openSettings,
                         onOpenSearch = { tab = Tab.Search.ordinal },
+                        onOpenDownloads = { tab = Tab.Downloads.ordinal },
                         onOpenPlaylist = openPlaylist,
                         onPlaying = openPlayerNow,
                         modifier = modifier,

@@ -12,6 +12,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.Contrast
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Folder
@@ -54,6 +58,7 @@ import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import io.github.kavumahakim.vbd.MusicStore
+import io.github.kavumahakim.vbd.AppUpdate
 import io.github.kavumahakim.vbd.MediaCache
 import io.github.kavumahakim.vbd.Streams
 import io.github.kavumahakim.vbd.BuildConfig
@@ -91,6 +96,20 @@ fun SettingsScreen(snackbar: SnackbarHostState, onBack: () -> Unit, modifier: Mo
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                 .padding(top = inner.calculateTopPadding(), bottom = 24.dp),
         ) {
+            SettingsGroup("Appearance") {
+                ChoiceRow(
+                    Icons.Rounded.DarkMode, "Theme",
+                    options = listOf("system" to "Follow the phone", "light" to "Light", "dark" to "Dark"),
+                    value = s.themeMode,
+                    onChange = { m -> set { it.copy(themeMode = m) } },
+                )
+                SettingRow(Icons.Rounded.Palette, "Colour",
+                    if (wallpaperColorsAvailable) "Wallpaper follows your phone's colours" else null)
+                AccentPicker(s.accent, onSelect = { a -> set { it.copy(accent = a) } })
+                SwitchRow(Icons.Rounded.Contrast, "Pure black in dark mode", "Easier on OLED screens and the battery",
+                    s.pureBlack) { v -> set { it.copy(pureBlack = v) } }
+            }
+
             SettingsGroup("Video") {
                 ChoiceRow(
                     Icons.Rounded.HighQuality, "Quality",
@@ -116,6 +135,10 @@ fun SettingsScreen(snackbar: SnackbarHostState, onBack: () -> Unit, modifier: Mo
                     enabled = s.audioFormat !in Ytdlp.LOSSLESS_AUDIO,
                     hint = if (s.audioFormat in Ytdlp.LOSSLESS_AUDIO) "not used for lossless" else null,
                 )
+                SwitchRow(Icons.Rounded.Image, "Album art",
+                    if (s.audioFormat in Ytdlp.ART_FORMATS) "Adds the cover to each song, cropped square"
+                    else "WAV files cannot hold a cover",
+                    s.albumArt) { v -> set { it.copy(albumArt = v) } }
             }
 
             SettingsGroup("Subtitles") {
@@ -240,9 +263,32 @@ fun SettingsScreen(snackbar: SnackbarHostState, onBack: () -> Unit, modifier: Mo
                 }
             }
 
+            SettingsGroup("App updates") {
+                val updateState by AppUpdate.state.collectAsState()
+                SwitchRow(Icons.Rounded.Autorenew, "Check GitHub for new versions",
+                    "Once a day; nothing is installed without asking",
+                    s.checkAppUpdates) { v -> set { it.copy(checkAppUpdates = v) } }
+                val line = when (val st = updateState) {
+                    AppUpdate.State.Checking -> "Checking…"
+                    AppUpdate.State.UpToDate -> "${BuildConfig.VERSION_NAME} is the newest release"
+                    is AppUpdate.State.Available -> "Version ${st.release.version} is available"
+                    is AppUpdate.State.Downloading -> "Downloading ${st.release.version}…"
+                    is AppUpdate.State.Installing -> "Installing ${st.release.version}…"
+                    is AppUpdate.State.Failed -> st.message
+                    else -> "You have ${BuildConfig.VERSION_NAME}"
+                }
+                SettingRow(Icons.Rounded.SystemUpdate, "Video Batch Downloader", line) {
+                    FilledTonalButton(
+                        enabled = updateState !is AppUpdate.State.Checking &&
+                            updateState !is AppUpdate.State.Downloading && updateState !is AppUpdate.State.Installing,
+                        onClick = { AppUpdate.check(context, manual = true) },
+                    ) { Text("Check") }
+                }
+            }
+
             SettingsGroup("About") {
                 SettingRow(Icons.Rounded.Info, "Video Batch Downloader ${BuildConfig.VERSION_NAME}",
-                    "Downloads with yt-dlp and FFmpeg")
+                    "Downloads with yt-dlp and FFmpeg; NewPipe is the backup for YouTube")
             }
             Spacer(Modifier.height(8.dp))
         }

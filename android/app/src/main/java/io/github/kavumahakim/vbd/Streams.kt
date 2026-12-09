@@ -19,6 +19,11 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.StreamInfo
 
 /**
  * Turns a page link (or a yt-dlp search such as ytsearch1:artist title) into
@@ -38,8 +43,10 @@ object Streams {
     enum class Quality(val label: String, val format: String) {
         // Direct (http) links only: the player reads each song as one file, so an
         // HLS-only source (SoundCloud today) is refused instead of half-playing.
-        Normal("Normal · about 130 kbps", "ba[ext=m4a][protocol^=http]/ba[protocol^=http]/b[protocol^=http]"),
-        DataSaver("Data saver · about 50 kbps", "wa[ext=m4a][protocol^=http]/ba[abr<=70][protocol^=http]/wa[protocol^=http]/ba[protocol^=http]/b[protocol^=http]"),
+        // YouTube's itags first, the same ones the NewPipe lookup takes, so a song's
+        // cached bytes match whichever engine found its link.
+        Normal("Normal · about 130 kbps", "140/ba[ext=m4a][protocol^=http]/ba[protocol^=http]/b[protocol^=http]"),
+        DataSaver("Data saver · about 50 kbps", "139/140/wa[ext=m4a][protocol^=http]/ba[abr<=70][protocol^=http]/wa[protocol^=http]/ba[protocol^=http]/b[protocol^=http]"),
     }
 
     data class Resolved(
@@ -72,12 +79,18 @@ object Streams {
     private lateinit var app: Context
     private lateinit var prefs: SharedPreferences
     private val links = ConcurrentHashMap<String, Resolved>()
-    private val inflight = ConcurrentHashMap<String, CompletableFuture<Resolved>>()
+    private val inflight = ConcurrentHashMap<String, Lookup>()
+    /** Keys of the songs the player will reach next; older prefetches are dropped. */
+    @Volatile private var wanted: Set<String> = emptySet()
     // One quality per song for the life of the app: cached bytes of one
     // quality must never be continued with bytes of another.
     private val pinned = ConcurrentHashMap<String, Quality>()
-    // The playing song plus the next two can all be looked up at once.
-    private val pool = Executors.newFixedThreadPool(3)
+    // Prefetches only, two at a time: a slow phone gains nothing from more
+    // yt-dlp processes fighting for the CPU. The playing song runs on the player's thread.
+    private val pool = Executors.newFixedThreadPool(2)
+    // NewPipe runs here so a lookup can stop waiting on it after NEWPIPE_LIMIT_S.
+    private val newPipePool = Executors.newCachedThreadPool()
+    private const val NEWPIPE_LIMIT_S = 15L
     private val _lastLookupMs = MutableStateFlow(-1L)
 
     /** How long the most recent yt-dlp lookup took, for Settings. -1 before the first. */
@@ -127,38 +140,66 @@ object Streams {
 
     // ---------------------------------------------------------------- lookups
 
-    /** Blocking: call from a worker thread (Media3 calls it on its loader thread). */
-    fun resolve(pageUrl: String): Resolved {
-        val key = "${qualityFor(pageUrl).name}|$pageUrl"
-        links[key]?.takeIf { it.expiresAt > System.currentTimeMillis() }?.let { return it }
-        val future = start(pageUrl, key)
-        return try {
-            future.get()
-        } catch (e: ExecutionException) {
-            throw (e.cause as? IOException) ?: IOException(e.cause?.message ?: "Could not find a stream", e.cause)
-        } catch (e: InterruptedException) {
-            throw IOException("Stream lookup was interrupted", e)
+    /**
+     * One song's lookup. Whoever claims [started] first runs it: a prefetch
+     * thread, or the player itself when it needs the song before a prefetch
+     * thread got to it. Everyone else waits on [future].
+     */
+    private class Lookup {
+        val future = CompletableFuture<Resolved>()
+        val started = AtomicBoolean(false)
+    }
+
+    private fun run(l: Lookup, pageUrl: String, key: String) {
+        if (!l.started.compareAndSet(false, true)) return
+        try {
+            l.future.complete(lookup(pageUrl, key))
+        } catch (e: Throwable) {
+            l.future.completeExceptionally(e)
         } finally {
-            // Only this attempt's entry: a newer one for the same song stays.
-            inflight.remove(key, future)
+            inflight.remove(key, l)
         }
     }
 
     /**
-     * Look a song up in the background so it starts at once when its turn
-     * comes. It only queues the lookup and never waits on the pool itself:
-     * a prefetch blocking a pool thread on another pool task could deadlock it.
+     * Blocking: Media3 calls it on its loader thread. The song being played
+     * never queues behind prefetches: unless a lookup for it is already
+     * running, it is looked up right here, at once.
      */
-    fun prefetch(pageUrl: String) {
+    fun resolve(pageUrl: String): Resolved {
         val key = "${qualityFor(pageUrl).name}|$pageUrl"
-        if (links[key]?.let { it.expiresAt > System.currentTimeMillis() } == true) return
-        val future = start(pageUrl, key)
-        future.whenComplete { _, _ -> inflight.remove(key, future) }
+        links[key]?.takeIf { it.expiresAt > System.currentTimeMillis() }?.let { return it }
+        val l = inflight.computeIfAbsent(key) { Lookup() }
+        run(l, pageUrl, key)
+        return try {
+            l.future.get()
+        } catch (e: ExecutionException) {
+            throw (e.cause as? IOException) ?: IOException(e.cause?.message ?: "Could not find a stream", e.cause)
+        } catch (e: InterruptedException) {
+            throw IOException("Stream lookup was interrupted", e)
+        }
     }
 
-    /** The one lookup in flight for [key], started if there is none. */
-    private fun start(pageUrl: String, key: String): CompletableFuture<Resolved> =
-        inflight.computeIfAbsent(key) { CompletableFuture.supplyAsync({ lookup(pageUrl, key) }, pool) }
+    /**
+     * Look the songs coming up in the background, so each starts at once
+     * when its turn comes. Replaces the previous list: a song skipped past is
+     * dropped if its lookup has not begun, so it never holds up newer ones.
+     */
+    fun prefetch(pageUrls: List<String>) {
+        val keys = pageUrls.associateBy { "${qualityFor(it).name}|$it" }
+        wanted = keys.keys
+        for ((key, pageUrl) in keys) {
+            if (links[key]?.let { it.expiresAt > System.currentTimeMillis() } == true) continue
+            var created = false
+            val l = inflight.computeIfAbsent(key) { created = true; Lookup() }
+            if (!created) continue
+            pool.execute {
+                if (key in wanted) run(l, pageUrl, key)
+                // Not wanted any more: let the player start it fresh if it ever asks.
+                else if (!l.started.get()) inflight.remove(key, l)
+            }
+        }
+    }
 
     /** Forget a link that stopped working (HTTP 403 once YouTube expires it early). */
     fun invalidate(pageUrl: String) {
@@ -172,25 +213,62 @@ object Streams {
         Quality.entries.firstNotNullOfOrNull { q -> links["${q.name}|$pageUrl"] }
 
     private fun lookup(pageUrl: String, key: String): Resolved {
-        runBlocking { Engine.await() }
         val quality = qualityFor(pageUrl)
+        val started = SystemClock.elapsedRealtime()
+        // YouTube links go to NewPipe first: it runs in-process and answers in about
+        // a second, where yt-dlp needs several just to start Python.
+        val resolved = (if (Backup.handles(pageUrl)) newPipeLookup(pageUrl, quality) else null)
+            ?: ytdlpLookup(pageUrl, quality)
+        val took = SystemClock.elapsedRealtime() - started
+        _lastLookupMs.value = took
+        Log.i(TAG, "Looked up $pageUrl in $took ms")
+        links[key] = resolved
+        prefs.edit().putString(key, resolved.toJson()).apply()
+        onResolved?.invoke(pageUrl, resolved)
+        return resolved
+    }
+
+    private fun expiresAt(url: String): Long {
+        val expire = Regex("[?&]expire=(\\d+)").find(url)?.groupValues?.get(1)?.toLongOrNull()?.times(1000)
+        return (expire ?: (System.currentTimeMillis() + FALLBACK_LIFETIME_MS)) - EXPIRY_MARGIN_MS
+    }
+
+    /** Null when NewPipe cannot help, so yt-dlp gets its turn. */
+    private fun newPipeLookup(pageUrl: String, quality: Quality): Resolved? = try {
+        // On a slow connection NewPipe could wait almost a minute on YouTube:
+        // give it a fair chance, then let yt-dlp try.
+        val (info, audio) = newPipePool.submit<Pair<StreamInfo, AudioStream>> {
+            Backup.playerAudio(pageUrl, dataSaver = quality == Quality.DataSaver)
+        }.get(NEWPIPE_LIMIT_S, TimeUnit.SECONDS)
+        Resolved(
+            url = audio.content,
+            headers = mapOf("User-Agent" to Backup.userAgent(audio.content)),
+            expiresAt = expiresAt(audio.content),
+            title = info.name.orEmpty(),
+            artist = info.uploaderName.orEmpty().removeSuffix(" - Topic"),
+            duration = info.duration.takeIf { it > 0 }?.toDouble(),
+            thumbnail = info.thumbnails.maxByOrNull { it.height }?.url.orEmpty(),
+            webpage = info.url.orEmpty(),
+        )
+    } catch (e: Exception) {
+        val reason = if (e is TimeoutException) "no answer in $NEWPIPE_LIMIT_S s" else (e.cause ?: e).message
+        Log.w(TAG, "NewPipe could not look up $pageUrl, trying yt-dlp: $reason")
+        null
+    }
+    private fun ytdlpLookup(pageUrl: String, quality: Quality): Resolved {
+        runBlocking { Engine.await() }
         val request = YoutubeDLRequest(pageUrl)
             .addOption("-f", quality.format)
             .addOption("-j")
             .addOption("--no-playlist")
             .addOption("--no-warnings")
-        val started = SystemClock.elapsedRealtime()
         val out = try {
-            YoutubeDL.getInstance().execute(request).out
+            Engine.usingYtdlp { YoutubeDL.getInstance().execute(request) }.out
         } catch (e: YoutubeDLException) {
             throw IOException(Ytdlp.cleanError(e.message.orEmpty()))
         } catch (e: YoutubeDL.CanceledException) {
             throw IOException("Stream lookup was cancelled")
         }
-        val took = SystemClock.elapsedRealtime() - started
-        _lastLookupMs.value = took
-        Log.i(TAG, "Looked up $pageUrl in $took ms")
-
         val line = out.lines().lastOrNull { it.startsWith("{") } ?: throw IOException("yt-dlp found no stream")
         val info = JSONObject(line)
         // A merged format carries its parts in requested_formats; take the audio one.
@@ -200,13 +278,10 @@ object Streams {
         if (url.isEmpty()) throw IOException("yt-dlp found no playable stream")
         val headersJson = format.optJSONObject("http_headers") ?: info.optJSONObject("http_headers")
         val headers = headersJson?.keys()?.asSequence()?.associateWith { headersJson.optString(it) }.orEmpty()
-        val expire = Regex("[?&]expire=(\\d+)").find(url)?.groupValues?.get(1)?.toLongOrNull()?.times(1000)
-        val expiresAt = (expire ?: (System.currentTimeMillis() + FALLBACK_LIFETIME_MS)) - EXPIRY_MARGIN_MS
-
-        val resolved = Resolved(
+        return Resolved(
             url = url,
             headers = headers,
-            expiresAt = expiresAt,
+            expiresAt = expiresAt(url),
             title = info.str("track").ifEmpty { info.str("title") },
             artist = info.str("artist").ifEmpty { info.str("uploader") }.ifEmpty { info.str("channel") }
                 .removeSuffix(" - Topic"),
@@ -214,9 +289,5 @@ object Streams {
             thumbnail = bestThumbnail(info),
             webpage = info.str("webpage_url"),
         )
-        links[key] = resolved
-        prefs.edit().putString(key, resolved.toJson()).apply()
-        onResolved?.invoke(pageUrl, resolved)
-        return resolved
     }
 }
