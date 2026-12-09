@@ -42,6 +42,35 @@
             </intent-filter>
         </activity>
 
+        <!-- "Share → Download now" and "Open with": queues the link and closes,
+             leaving the user in the app they shared from. -->
+        <activity
+            android:name=".ShareActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:label="@string/share_download"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Vbd.Translucent">
+            <intent-filter android:label="@string/share_download">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter android:label="@string/share_download">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+                <data android:host="youtube.com" />
+                <data android:host="www.youtube.com" />
+                <data android:host="m.youtube.com" />
+                <data android:host="music.youtube.com" />
+                <data android:host="youtu.be" />
+                <data android:host="open.spotify.com" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".DownloadService"
             android:exported="false"

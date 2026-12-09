@@ -13,6 +13,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Contrast
+import androidx.compose.material.icons.rounded.Animation
+import androidx.compose.material.icons.rounded.FormatColorFill
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Palette
@@ -46,6 +48,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import android.text.format.Formatter
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SignalCellularAlt
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Timer
@@ -105,9 +112,22 @@ fun SettingsScreen(snackbar: SnackbarHostState, onBack: () -> Unit, modifier: Mo
                 )
                 SettingRow(Icons.Rounded.Palette, "Colour",
                     if (wallpaperColorsAvailable) "Wallpaper follows your phone's colours" else null)
-                AccentPicker(s.accent, onSelect = { a -> set { it.copy(accent = a) } })
+                AccentPicker(
+                    s.accent, s.customHue, s.customSaturation,
+                    onSelect = { a -> set { it.copy(accent = a) } },
+                    onCustom = { h, sat -> set { it.copy(accent = "custom", customHue = h, customSaturation = sat) } },
+                )
+                SwitchRow(Icons.Rounded.FormatColorFill, "Tinted backgrounds",
+                    "Backgrounds and cards take a hint of the colour",
+                    s.tintedSurfaces) { v -> set { it.copy(tintedSurfaces = v) } }
                 SwitchRow(Icons.Rounded.Contrast, "Pure black in dark mode", "Easier on OLED screens and the battery",
                     s.pureBlack) { v -> set { it.copy(pureBlack = v) } }
+                ChoiceRow(
+                    Icons.Rounded.Animation, "Screen transitions",
+                    options = listOf("slide" to "Slide", "fade" to "Fade", "off" to "Off"),
+                    value = s.transitions,
+                    onChange = { t -> set { it.copy(transitions = t) } },
+                )
             }
 
             SettingsGroup("Video") {
@@ -198,6 +218,21 @@ fun SettingsScreen(snackbar: SnackbarHostState, onBack: () -> Unit, modifier: Mo
                     "Lets everything be downloaded again",
                     onClick = { Downloads.clearHistory(); say("Download history cleared.") })
                 SettingRow(Icons.Rounded.FolderOpen, "Saved to", MediaSaver.LOCATION)
+                SettingRow(Icons.Rounded.Share, "Share to download",
+                    "In YouTube or Spotify, tap Share → Download now")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    // Android 12+ sends web links to an app only once the user allows it here.
+                    SettingRow(Icons.AutoMirrored.Rounded.OpenInNew, "Open YouTube and Spotify links here",
+                        "Open by default → Add links, then tick the sites",
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(android.provider.Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS,
+                                        Uri.parse("package:${context.packageName}")),
+                                )
+                            }.onFailure { say("Open App info → Open by default to allow it.") }
+                        })
+                }
             }
 
             SettingsGroup("Streaming") {

@@ -10,7 +10,21 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Box
@@ -108,6 +122,39 @@ private enum class Tab(val label: String, val selectedIcon: ImageVector, val ico
     Downloads("Downloads", Icons.Rounded.Download, Icons.Outlined.Download),
 }
 
+/** What fills the screen: a tab, or a page shown over it. */
+private data class Screen(val tab: Int, val page: String?)
+
+private val EmphasizedDecelerate = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f)
+private val EmphasizedAccelerate = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)
+
+/**
+ * "slide": screens move sideways, opening a page comes in from the right and
+ * Back sends it out the same way; tabs slide toward the side they sit on.
+ * "fade": Material's fade-through, a quick fade out then a fade and grow in.
+ * "off": an instant cut.
+ */
+private fun AnimatedContentTransitionScope<Screen>.screenTransition(style: String): ContentTransform {
+    val from = initialState
+    val to = targetState
+    if (style == "off") return EnterTransition.None togetherWith ExitTransition.None
+    if (style == "fade") {
+        return (fadeIn(tween(220, delayMillis = 90)) + scaleIn(tween(220, delayMillis = 90), initialScale = 0.94f))
+            .togetherWith(fadeOut(tween(90)))
+    }
+    val forward = when {
+        from.page == null && to.page != null -> true
+        from.page != null && to.page == null -> false
+        from.page != null -> true
+        else -> to.tab >= from.tab
+    }
+    val dir = if (forward) 1 else -1
+    val move = tween<IntOffset>(360, easing = EmphasizedDecelerate)
+    return (slideInHorizontally(move) { dir * it / 4 } + fadeIn(tween(200, delayMillis = 60)))
+        .togetherWith(slideOutHorizontally(move) { -dir * it / 4 } + fadeOut(tween(120)))
+        .apply { targetContentZIndex = if (forward) 1f else 0f }
+}
+
 /** A page shown over a tab: Settings, or one playlist. */
 private const val PAGE_SETTINGS = "settings"
 private const val PAGE_PLAYLIST = "playlist:"
@@ -120,6 +167,7 @@ private fun AppRoot(shared: MutableStateFlow<String?>, openPlayer: MutableStateF
     val snackbar = remember { SnackbarHostState() }
     val player by PlayerConnection.controller.collectAsState()
     val ui = rememberPlayerUi(player)
+    val settings by SettingsStore.state.collectAsState()
 
     // Android 9 and older need storage access before anything can be saved.
     // (Notifications are asked for on the first download, where the reason is clear.)
@@ -172,38 +220,47 @@ private fun AppRoot(shared: MutableStateFlow<String?>, openPlayer: MutableStateF
             val openSettings = { page = PAGE_SETTINGS }
             val openPlaylist = { id: String -> page = PAGE_PLAYLIST + id }
             val openPlayerNow = { playerOpen = true }
-            val current = page
-            when {
-                current == PAGE_SETTINGS -> SettingsScreen(snackbar, onBack = { page = null }, modifier = modifier)
-                current != null && current.startsWith(PAGE_PLAYLIST) ->
-                    PlaylistScreen(current.removePrefix(PAGE_PLAYLIST), snackbar, onBack = { page = null }, modifier = modifier)
-                else -> when (Tab.entries[tab]) {
-                    Tab.Home -> HomeScreen(
-                        snackbar, hasMedia = ui.hasMedia,
-                        onOpenSettings = openSettings,
-                        onOpenSearch = { tab = Tab.Search.ordinal },
-                        onOpenDownloads = { tab = Tab.Downloads.ordinal },
-                        onOpenPlaylist = openPlaylist,
-                        onPlaying = openPlayerNow,
-                        modifier = modifier,
-                    )
-                    Tab.Search -> SearchScreen(snackbar, onQueued = { tab = Tab.Downloads.ordinal }, modifier = modifier)
-                    Tab.Library -> LibraryScreen(
-                        snackbar, onPlaying = openPlayerNow, onOpenPlaylist = openPlaylist,
-                        onOpenSettings = openSettings, modifier = modifier,
-                    )
-                    Tab.Downloads -> DownloadScreen(
-                        shared, snackbar, modifier,
-                        onPlaying = openPlayerNow,
-                        onOpenSettings = openSettings,
-                    )
+            AnimatedContent(
+                targetState = Screen(tab, page),
+                transitionSpec = { screenTransition(settings.transitions) },
+                label = "screen",
+            ) { screen ->
+                val current = screen.page
+                when {
+                    current == PAGE_SETTINGS -> SettingsScreen(snackbar, onBack = { page = null }, modifier = modifier)
+                    current != null && current.startsWith(PAGE_PLAYLIST) ->
+                        PlaylistScreen(current.removePrefix(PAGE_PLAYLIST), snackbar, onBack = { page = null }, modifier = modifier)
+                    else -> when (Tab.entries[screen.tab]) {
+                        Tab.Home -> HomeScreen(
+                            snackbar, hasMedia = ui.hasMedia,
+                            onOpenSettings = openSettings,
+                            onOpenSearch = { tab = Tab.Search.ordinal },
+                            onOpenDownloads = { tab = Tab.Downloads.ordinal },
+                            onOpenPlaylist = openPlaylist,
+                            onPlaying = openPlayerNow,
+                            modifier = modifier,
+                        )
+                        Tab.Search -> SearchScreen(snackbar, onQueued = { tab = Tab.Downloads.ordinal }, modifier = modifier)
+                        Tab.Library -> LibraryScreen(
+                            snackbar, onPlaying = openPlayerNow, onOpenPlaylist = openPlaylist,
+                            onOpenSettings = openSettings, modifier = modifier,
+                        )
+                        Tab.Downloads -> DownloadScreen(
+                            shared, snackbar, modifier,
+                            onPlaying = openPlayerNow,
+                            onOpenSettings = openSettings,
+                        )
+                    }
                 }
             }
         }
+        val still = settings.transitions == "off"
         AnimatedVisibility(
             visible = playerOpen && player != null && ui.hasMedia,
-            enter = slideInVertically { it },
-            exit = slideOutVertically { it },
+            enter = if (still) EnterTransition.None
+                else slideInVertically(tween(380, easing = EmphasizedDecelerate)) { it } + fadeIn(tween(200)),
+            exit = if (still) ExitTransition.None
+                else slideOutVertically(tween(260, easing = EmphasizedAccelerate)) { it } + fadeOut(tween(260, 80)),
         ) {
             player?.let { PlayerScreen(it, ui, onClose = { playerOpen = false }) }
         }

@@ -10,9 +10,20 @@ way as on the desktop app.
 - **Downloads tab:** paste one link per line, choose **Video** or **Audio
   only**, and tap **Start download**. Each video gets a card with its progress,
   and you can cancel it, retry it, or open it when it's done.
-- **Share to the app:** in YouTube, Instagram, a browser or any other app,
-  choose **Share → Video Batch Downloader**. The link lands in the box, ready
-  to start.
+- **Share to download:** in YouTube, Spotify, a browser or any other app,
+  choose **Share → Download now**. The download starts right away with your
+  current settings, and you stay in the app you shared from. Choose **Share →
+  Video Batch Downloader** instead to open the app with the link in the box,
+  so you can pick Play or change settings first.
+- **Open with:** the app also offers itself for YouTube, YouTube Music and
+  Spotify web links. Android 12 and newer only sends such links to an app the
+  user allows: **Settings → Open YouTube and Spotify links here** opens the
+  screen where you add them.
+- **Make it yours:** Settings → Appearance has light, dark or system theme,
+  your wallpaper's colours (Android 12+), ten preset colours or a **Custom**
+  colour you mix from a hue and a strength, tinted backgrounds, and pure
+  black for OLED screens. Colour changes fade in smoothly. **Screen
+  transitions** can slide, fade or be turned off.
 - **Playlists and channels** are split into one card per video. You can limit
   how many videos are taken, and each playlist can go into its own folder.
 - **Spotify links** (tracks, albums, playlists) are read for their track

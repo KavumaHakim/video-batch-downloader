@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Video Batch Downloader</string>
+    <!-- The share-sheet and "Open with" entry that starts the download at once. -->
+    <string name="share_download">Download now</string>
 </resources>

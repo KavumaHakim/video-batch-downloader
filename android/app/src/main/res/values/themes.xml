@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Vbd" parent="android:Theme.Material.Light.NoActionBar" />
+    <!-- Invisible: ShareActivity shows only a toast (and, once, the notification prompt). -->
+    <style name="Theme.Vbd.Translucent" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
 </resources>

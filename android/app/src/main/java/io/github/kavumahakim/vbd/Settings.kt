@@ -37,6 +37,13 @@ data class Settings(
     val accent: String = "wallpaper",
     /** Pure black backgrounds in dark mode, easier on OLED batteries. */
     val pureBlack: Boolean = false,
+    /** The "custom" accent: a hue (0-360) and how strong it is (0-1). */
+    val customHue: Float = 210f,
+    val customSaturation: Float = 0.45f,
+    /** Give backgrounds and cards a faint shade of the accent colour. */
+    val tintedSurfaces: Boolean = false,
+    /** How screens change: "slide", "fade" or "off". */
+    val transitions: String = "slide",
 ) {
     /** One line describing what Start download will produce, e.g. "MP4 · H.264 · 1080p". */
     val summary: String
@@ -47,6 +54,9 @@ data class Settings(
             "MP4 · H.264 · $quality"
         }
 }
+
+/** Screen transition styles, as stored in [Settings.transitions]. */
+val TRANSITIONS = listOf("slide", "fade", "off")
 
 object SettingsStore {
     private lateinit var prefs: SharedPreferences
@@ -82,6 +92,11 @@ object SettingsStore {
             themeMode = prefs.getString("themeMode", d.themeMode) ?: d.themeMode,
             accent = prefs.getString("accent", d.accent) ?: d.accent,
             pureBlack = prefs.getBoolean("pureBlack", d.pureBlack),
+            customHue = prefs.getFloat("customHue", d.customHue).coerceIn(0f, 360f),
+            customSaturation = prefs.getFloat("customSaturation", d.customSaturation).coerceIn(0f, 1f),
+            tintedSurfaces = prefs.getBoolean("tintedSurfaces", d.tintedSurfaces),
+            transitions = (prefs.getString("transitions", d.transitions) ?: d.transitions)
+                .takeIf { it in TRANSITIONS } ?: d.transitions,
         )
     }
 
@@ -111,6 +126,10 @@ object SettingsStore {
             .putString("themeMode", s.themeMode)
             .putString("accent", s.accent)
             .putBoolean("pureBlack", s.pureBlack)
+            .putFloat("customHue", s.customHue)
+            .putFloat("customSaturation", s.customSaturation)
+            .putBoolean("tintedSurfaces", s.tintedSurfaces)
+            .putString("transitions", s.transitions)
             .apply()
     }
 }
