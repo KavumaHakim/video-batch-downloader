@@ -56,7 +56,8 @@ object SongInfo {
         if (t.isEmpty()) return null
         val key = "$a|$t"
         lyrics[key]?.let { return it.takeIf { it !== NONE } }
-        val q = "track_name=${enc(t)}&artist_name=${enc(a)}"
+        // An empty artist_name is refused by LRCLIB's exact lookup and narrows its search.
+        val q = "track_name=${enc(t)}" + if (a.isEmpty()) "" else "&artist_name=${enc(a)}"
         val found = runCatching {
             // An exact match needs the length; without one, or on a miss, search instead.
             val exact = durationSec?.let {

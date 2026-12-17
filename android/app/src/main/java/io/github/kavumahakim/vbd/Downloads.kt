@@ -345,8 +345,8 @@ object Downloads {
         if (job.playlistTitle.isNotEmpty()) request.addOption("--sleep-requests", "0.75")
         request.addOption("--embed-metadata")
         if (withAria2) {
+            // yt-dlp asks aria2 for 16 connections per file.
             request.addOption("--downloader", "libaria2c.so")
-            request.addOption("--external-downloader-args", "aria2c:-x 16 -s 16 -k 1M")
         }
         if (s.audioOnly) {
             request.addOption("-f", "ba/b")
@@ -416,6 +416,7 @@ object Downloads {
             it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") && ".temp." !in it.name && it.name != META_FILE
         }.sortedBy { it.name }.toList()
         if (withArt && files.size == 1) realCover(job, files.single(), File(workDir, META_FILE))
+        if (job.id in cancelled) return     // cancelled while the cover went in
         if (files.isEmpty()) {
             if ("already been recorded in the archive" in output) {
                 update(job.id) { it.copy(status = JobStatus.Skipped, progress = 1f) }

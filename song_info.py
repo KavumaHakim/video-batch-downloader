@@ -105,7 +105,8 @@ def lyrics(artist: str, title: str, duration: Optional[float] = None) -> Optiona
     key = f"{a}|{t}"
     if key in _lyrics:
         return _lyrics[key]
-    query = {"track_name": t, "artist_name": a}
+    # An empty artist_name is refused by LRCLIB's exact lookup and narrows its search.
+    query = {"track_name": t, **({"artist_name": a} if a else {})}
 
     def has(entry: Any) -> bool:
         return isinstance(entry, dict) and bool((entry.get("syncedLyrics") or entry.get("plainLyrics") or "").strip())

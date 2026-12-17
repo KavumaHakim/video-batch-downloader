@@ -20,6 +20,8 @@ import aria2_setup
 import fallback
 import song_info
 
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 YT_DLP_IMPORT_ERROR = ""
 try:
     import ytdlp_update
@@ -30,6 +32,72 @@ try:
 except Exception as _exc:  # The GUI shows the reason instead of a bare "missing".
     yt_dlp = None  # type: ignore[assignment]
     YT_DLP_IMPORT_ERROR = f"{_exc.__class__.__name__}: {_exc}"
+
+# aria2's console line: "[#2089b0 400KiB/33MiB(1%) CN:16 DL:2.1MiB ETA:15s]".
+ARIA2_READOUT = re.compile(
+    r"\[#\w+ ([\d.]+)(\w*?)B/([\d.]+)(\w*?)B\(\d+%\)(?:.*?DL:([\d.]+)(\w*?)B)?(?:.*?ETA:((?:\d+[hms])+))?")
+_UNITS = {"": 1, "Ki": 1024, "Mi": 1024 ** 2, "Gi": 1024 ** 3, "Ti": 1024 ** 4}
+
+
+def parse_aria2_readout(line: str) -> Optional[dict[str, Any]]:
+    """Bytes done, total, speed and ETA from one aria2 console line, or None."""
+    match = ARIA2_READOUT.search(line)
+    if not match or match[2] not in _UNITS or match[4] not in _UNITS:
+        return None
+    eta = sum(int(n) * {"h": 3600, "m": 60, "s": 1}[u] for n, u in re.findall(r"(\d+)([hms])", match[7] or ""))
+    return {
+        "downloaded_bytes": int(float(match[1]) * _UNITS[match[2]]),
+        "total_bytes": int(float(match[3]) * _UNITS[match[4]]) or None,
+        "speed": float(match[5]) * _UNITS.get(match[6], 1) if match[5] else None,
+        "eta": eta if match[7] else None,
+    }
+
+
+def _watched_aria2(fd: Any, cmd: list[str], info_dict: dict[str, Any]) -> tuple[str, str, int]:
+    """Run aria2c the way yt-dlp would, but report its progress as it goes.
+
+    yt-dlp itself waits for aria2c in silence, so the row would sit at 0% and
+    Cancel, which works by raising from a progress hook, could not stop it.
+    """
+    # yt-dlp turns the readout off when it runs quietly; it is the only progress aria2 gives.
+    cmd = [cmd[0], "--show-console-readout=true"] + [c for c in cmd[1:] if not c.startswith("--show-console-readout")]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                            creationflags=NO_WINDOW)
+    latest: dict[str, Any] = {}
+
+    def read() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:            # text mode splits aria2's \r-updated line too
+            latest.update(parse_aria2_readout(line) or {})
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    try:
+        while proc.poll() is None:
+            if latest:
+                fd._hook_progress({"status": "downloading", "filename": info_dict.get("_filename"), **latest},
+                                  info_dict)
+            time.sleep(0.3)
+    except BaseException:
+        proc.kill()                         # a hook raised: the download was cancelled
+        proc.wait()
+        raise
+    reader.join(2)
+    return "", "", proc.returncode
+
+
+# Only used when the progress patch is in: otherwise Cancel could not stop aria2.
+ARIA2_WATCHED = False
+if yt_dlp is not None:
+    try:
+        import importlib
+
+        _aria2_fd = importlib.import_module(f"{yt_dlp.__name__}.downloader.external").Aria2cFD
+        if callable(getattr(_aria2_fd, "_call_process", None)):
+            _aria2_fd._call_process = _watched_aria2
+            ARIA2_WATCHED = True
+    except Exception:
+        pass
 
 
 @dataclass
@@ -60,8 +128,6 @@ LOSSLESS_AUDIO = {"wav", "flac"}
 COVER_FORMATS = {"mp3", "m4a", "flac"}
 # yt-dlp reports a failed external downloader as "aria2c exited with code N".
 ARIA2_TROUBLE = re.compile(r"aria2c|external downloader", re.I)
-ARIA2_ARGS = ["-x", "16", "-s", "16", "-k", "1M"]
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 # DownloadConfig.video_codec -> the yt-dlp filter that picks it ("any" has none).
 # H.264 is the default because it plays on every PC; VP9 and AV1 are smaller
@@ -765,11 +831,10 @@ class DownloadManager:
             options["ffmpeg_location"] = str(Path(resolved).parent)
         elif config.ffmpeg_path:
             options["ffmpeg_location"] = config.ffmpeg_path
-        aria2 = aria2_setup.find_aria2c()
+        aria2 = aria2_setup.find_aria2c() if ARIA2_WATCHED else None
         if aria2:
-            # Many connections per file, as aria2 does; without it, yt-dlp's one.
+            # yt-dlp asks aria2 for 16 connections per file; without it, its own one.
             options["external_downloader"] = {"default": aria2}
-            options["external_downloader_args"] = {"aria2c": ARIA2_ARGS}
 
         postprocessors: list[dict[str, Any]] = []
         if config.audio_only:
