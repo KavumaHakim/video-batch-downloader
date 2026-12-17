@@ -565,7 +565,11 @@ class DownloadManager:
                             "thumbnail": job.thumbnail})
             if len(head) > 1:
                 self._prepare_multi(job, ydl, config, info, head, target_dir)
-            elif config.skip_existing and self._existing_output(ydl, item, config, target_dir):
+            elif item and item.get("extractor_key") == "Instagram":
+                # Instagram titles every reel "Video by <account>", so only the id
+                # tells two videos from one account apart.
+                ydl.params["outtmpl"]["default"] = str(target_dir / "%(title)s [%(id)s].%(ext)s")
+            if len(head) <= 1 and config.skip_existing and self._existing_output(ydl, item, config, target_dir):
                 job.output_path = str(self._prepared_path(ydl, item, target_dir, config.target_ext))
                 return "skipped"
             if self.cancel_event.is_set():
