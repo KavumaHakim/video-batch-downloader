@@ -6,6 +6,7 @@ the first time someone actually plays something.
 
 from __future__ import annotations
 
+import bisect
 import logging
 import random
 import re
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from downloader import best_thumbnail, yt_dlp
+import song_info
 from transcode import Transcoder, codec_label, video_codec
 from media_files import MEDIA_FILTER, PlayItem
 import worker_threads
@@ -111,6 +113,12 @@ QListWidget#queue { background: transparent; border: none; outline: none; }
 QListWidget#queue::item { padding: 7px 8px; border-radius: 6px; color: #c9d1d9; }
 QListWidget#queue::item:hover { background: #1b2129; }
 QListWidget#queue::item:selected { background: #1c2b3d; color: #f0f6fc; }
+QToolButton#text:checked { color: #58a6ff; }
+
+QListWidget#lyrics { background: #010409; border: none; outline: none; color: #6e7681; font-size: 17pt; font-weight: 600; padding: 24px 0; }
+QListWidget#lyrics::item { padding: 6px 24px; border-radius: 8px; }
+QListWidget#lyrics::item:hover { background: #0d1117; }
+QListWidget#lyrics::item:selected { background: transparent; color: #f0f6fc; }
 """
 
 
@@ -184,6 +192,9 @@ def resolve_stream(page_url: str, audio_only: bool, logger: logging.Logger | Non
         "title": info.get("title") or "",
         "thumbnail": info.get("thumbnail") or "",
         "uploader": info.get("uploader") or info.get("channel") or "",
+        "artist": info.get("artist") or info.get("creator") or info.get("uploader") or info.get("channel") or "",
+        "track": info.get("track") or "",
+        "duration": info.get("duration"),
         "webpage": info.get("webpage_url") or "",
         "video_url": video_url,
         "audio_url": audio_url,
@@ -261,6 +272,23 @@ class RadioFetcher(QThread):
         except Exception as exc:  # network, removed video, a site change...
             self.logger.warning("Radio for %s failed: %s", self.vid, exc)
         self.found.emit(self.token, entries[:RADIO_SIZE])
+
+
+class Lookup(QThread):
+    """Runs one blocking web lookup (a cover, lyrics) off the UI thread."""
+
+    done = Signal(int, object)          # token, result or None
+
+    def __init__(self, token: int, work: Callable[[], Any]) -> None:
+        super().__init__()
+        self.token, self.work = token, work
+
+    def run(self) -> None:
+        try:
+            result = self.work()
+        except Exception:               # offline, or the service changed: just no result
+            result = None
+        self.done.emit(self.token, result)
 
 
 class ElidedLabel(QLabel):
@@ -486,6 +514,10 @@ class PlayerWindow(QWidget):
         self._was_maximized = False
         self._last_toggle = 0.0
         self._thumbs: dict[str, QPixmap] = {}
+        self._lookups: set[Lookup] = set()
+        self._lyrics_on = False
+        self._lyrics_token = 0
+        self._lyric_times: list[int] = []   # when each line of time-stamped lyrics starts
         self._net = QNetworkAccessManager(self)
         self._icon_font = self._pick_icon_font()
 
@@ -574,6 +606,14 @@ class PlayerWindow(QWidget):
         self.art.action_clicked.connect(self._art_action)
         self.stack.addWidget(self.art)
         self.stack.addWidget(self.video)
+        self.lyrics_view = QListWidget()
+        self.lyrics_view.setObjectName("lyrics")
+        self.lyrics_view.setWordWrap(True)
+        self.lyrics_view.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.lyrics_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.lyrics_view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.lyrics_view.itemClicked.connect(self._lyric_clicked)
+        self.stack.addWidget(self.lyrics_view)
         stage_layout.addWidget(self.stack)
         main.addWidget(self.stage, 1)
 
@@ -638,6 +678,9 @@ class PlayerWindow(QWidget):
         self.radio_btn.setChecked(self.autoplay)
         self.radio_btn.toggled.connect(self._set_autoplay)
         self._set_autoplay(self.autoplay)
+        self.lyrics_btn = self._text_button("Lyrics", "Show the song's lyrics (Y)")
+        self.lyrics_btn.setCheckable(True)
+        self.lyrics_btn.toggled.connect(self._set_lyrics)
         self.speed_btn = self._text_button(speed_label(1.0), "Playback speed")
         speed_menu = QMenu(self.speed_btn)
         for rate in SPEEDS:
@@ -660,7 +703,7 @@ class PlayerWindow(QWidget):
         self.queue_btn.toggled.connect(self._toggle_queue)
         self.full_btn = self._icon_button("full", "Fullscreen (F)")
         self.full_btn.clicked.connect(self.toggle_fullscreen)
-        for widget in (self.download_btn, self.shuffle_btn, self.repeat_btn, self.speed_btn,
+        for widget in (self.download_btn, self.lyrics_btn, self.shuffle_btn, self.repeat_btn, self.speed_btn,
                        self.mute_btn, self.volume, self.queue_btn, self.full_btn):
             bar.addWidget(widget)
         cl.addLayout(bar)
@@ -726,6 +769,7 @@ class PlayerWindow(QWidget):
             (Qt.Key.Key_F11, self.toggle_fullscreen),
             (Qt.Key.Key_Escape, self._leave_fullscreen),
             (Qt.Key.Key_Q, lambda: self.queue_btn.toggle()),
+            (Qt.Key.Key_Y, lambda: self.lyrics_btn.toggle()),
             (Qt.Key.Key_S, lambda: self.shuffle_btn.toggle()),
             (Qt.Key.Key_BracketLeft, lambda: self._step_speed(-1)),
             (Qt.Key.Key_BracketRight, lambda: self._step_speed(1)),
@@ -903,7 +947,9 @@ class PlayerWindow(QWidget):
                 self.stack.setCurrentWidget(self.art)
                 return
             self._load(QUrl.fromLocalFile(item.path))
+            self._fetch_lyrics(item)
         elif item.resolved:
+            self._fetch_lyrics(item)
             self._load(QUrl(item.video_url), QUrl(item.audio_url) if item.audio_url else None)
         else:
             self._resolve(item)
@@ -944,6 +990,12 @@ class PlayerWindow(QWidget):
         if data.get("uploader") and not item.subtitle:
             item.subtitle = f"Streaming · {data['uploader']}"
             self.now_sub.setText(item.subtitle)
+        item.artist = data.get("artist") or item.artist
+        if data.get("track"):
+            item.track = data["track"]
+        item.duration = data.get("duration") or 0
+        self._fetch_cover(item)
+        self._fetch_lyrics(item)
         self.art.show_item(item.title, self._describe(item), self._thumb_for(item))
         self.art.set_message("")
         self._restyle_queue()
@@ -1270,6 +1322,13 @@ class PlayerWindow(QWidget):
         if not self.seek.isSliderDown():
             self.seek.setValue(position)
             self.time_label.setText(format_clock(position))
+        if self._lyric_times:
+            line = bisect.bisect_right(self._lyric_times, position) - 1
+            if line != self.lyrics_view.currentRow():
+                self.lyrics_view.setCurrentRow(line)
+                if line >= 0:
+                    self.lyrics_view.scrollToItem(self.lyrics_view.item(line),
+                                                  QAbstractItemView.ScrollHint.PositionAtCenter)
 
     def _duration_changed(self, duration: int) -> None:
         self.seek.setRange(0, max(0, duration))
@@ -1289,7 +1348,89 @@ class PlayerWindow(QWidget):
             show_video = not item.is_stream and not item.is_audio
         if self.art.message_is_error or item.codec or self._converting(item):
             show_video = False
-        self.stack.setCurrentWidget(self.video if show_video else self.art)
+        lyrics = self._lyrics_on and item.is_audio and not self.art.message
+        self.stack.setCurrentWidget(self.video if show_video else self.lyrics_view if lyrics else self.art)
+
+    # ------------------------------------------------------ cover and lyrics
+    def _look_up(self, token: int, work: Callable[[], Any], done: Callable[[int, Any], None]) -> None:
+        lookup = Lookup(token, work)
+        lookup.done.connect(done)
+        lookup.finished.connect(lambda l=lookup: self._lookups.discard(l))
+        lookup.finished.connect(lookup.deleteLater)
+        worker_threads.track(lookup)
+        self._lookups.add(lookup)
+        lookup.start()
+
+    def _song_name(self, item: PlayItem) -> tuple[str, str, float | None]:
+        """Artist, title and length in seconds for the lookups."""
+        title = item.track or item.title
+        if item.path:
+            title = Path(item.path).stem if title == Path(item.path).name else title
+        duration = item.duration or self.player.duration() / 1000 or None
+        return item.artist, title, duration
+
+    def _fetch_cover(self, item: PlayItem) -> None:
+        """Swap a streamed song's video still for its real album cover, when one is found."""
+        if not item.is_audio or not song_info.is_video_frame(item.thumbnail):
+            return
+        artist, title, duration = self._song_name(item)
+
+        def done(_token: int, url: Any) -> None:
+            if not url:
+                return
+            item.thumbnail = url
+            if self.current is item:
+                pixmap = self._thumb_for(item)      # None while loading; it shows itself once in
+                if pixmap is not None:
+                    self.art.show_item(item.title, self._describe(item), pixmap)
+
+        self._look_up(0, lambda: song_info.cover(artist, title, duration), done)
+
+    def _set_lyrics(self, on: bool) -> None:
+        self._lyrics_on = on
+        if on and self.current is not None:
+            self._fetch_lyrics(self.current)
+        self._choose_stage()
+
+    def _fetch_lyrics(self, item: PlayItem) -> None:
+        self._lyrics_token += 1
+        self._lyric_times = []
+        self.lyrics_view.clear()
+        if not self._lyrics_on or not item.is_audio:
+            return
+        self._lyric_line("Looking for lyrics…")
+        if item.is_stream and not item.resolved:
+            return                  # the stream's title and artist arrive with it; asked again then
+        artist, title, duration = self._song_name(item)
+        self._look_up(self._lyrics_token, lambda: song_info.lyrics(artist, title, duration), self._lyrics_found)
+
+    def _lyric_clicked(self, row: QListWidgetItem) -> None:
+        """Clicking a time-stamped line plays from it."""
+        ms = row.data(Qt.ItemDataRole.UserRole)
+        if ms is not None:
+            self._seek_to(ms)
+
+    def _lyric_line(self, text: str, ms: int | None = None) -> None:
+        row = QListWidgetItem(text or ("♪" if ms is not None else ""))
+        row.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        row.setData(Qt.ItemDataRole.UserRole, ms)
+        if ms is None:
+            row.setFlags(Qt.ItemFlag.NoItemFlags | Qt.ItemFlag.ItemIsEnabled)
+        self.lyrics_view.addItem(row)
+
+    def _lyrics_found(self, token: int, found: Any) -> None:
+        if token != self._lyrics_token:
+            return
+        self.lyrics_view.clear()
+        if not found:
+            self._lyric_line("No lyrics found for this song")
+        elif found["lines"]:
+            self._lyric_times = [ms for ms, _ in found["lines"]]
+            for ms, text in found["lines"]:
+                self._lyric_line(text, ms)
+        else:
+            for text in found["plain"].splitlines():
+                self._lyric_line(text)
 
     def _metadata_changed(self) -> None:
         item = self.current

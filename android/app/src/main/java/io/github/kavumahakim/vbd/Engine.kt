@@ -1,6 +1,7 @@
 package io.github.kavumahakim.vbd
 
 import android.content.Context
+import com.yausername.aria2c.Aria2c
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CompletableDeferred
@@ -27,6 +28,9 @@ object Engine {
     private val _status = MutableStateFlow("Starting yt-dlp…")
     private val _version = MutableStateFlow("")
     private val _failed = MutableStateFlow(false)
+    /** True once aria2 is unpacked, so downloads can use many connections per file. */
+    @Volatile var aria2Ready = false
+        private set
 
     /** A line for the UI while the engine is busy or broken; "" when all is well. */
     val status: StateFlow<String> = _status.asStateFlow()
@@ -102,6 +106,8 @@ object Engine {
             try {
                 YoutubeDL.getInstance().init(app)
                 FFmpeg.getInstance().init(app)
+                // Without aria2, downloads still work over yt-dlp's single connection.
+                aria2Ready = runCatching { Aria2c.getInstance().init(app) }.isSuccess
                 if (SettingsStore.current.autoUpdate) autoUpdate(app)
                 _status.value = ""
                 deferred.complete(Unit)

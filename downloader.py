@@ -6,6 +6,7 @@ import itertools
 import logging
 import os
 import re
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -13,8 +14,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from queue import Queue
 from typing import Any, Callable, Iterable, Optional
+from urllib.request import Request, urlopen
 
+import aria2_setup
 import fallback
+import song_info
 
 YT_DLP_IMPORT_ERROR = ""
 try:
@@ -52,6 +56,12 @@ class DownloadJob:
 # Codec -> container extension yt-dlp writes after FFmpegExtractAudio.
 AUDIO_FORMATS = {"mp3": "mp3", "m4a": "m4a", "opus": "opus", "wav": "wav", "flac": "flac"}
 LOSSLESS_AUDIO = {"wav", "flac"}
+# Audio formats that take a cover the way FFmpeg writes one (Ogg and WAV do not).
+COVER_FORMATS = {"mp3", "m4a", "flac"}
+# yt-dlp reports a failed external downloader as "aria2c exited with code N".
+ARIA2_TROUBLE = re.compile(r"aria2c|external downloader", re.I)
+ARIA2_ARGS = ["-x", "16", "-s", "16", "-k", "1M"]
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 # DownloadConfig.video_codec -> the yt-dlp filter that picks it ("any" has none).
 # H.264 is the default because it plays on every PC; VP9 and AV1 are smaller
@@ -578,8 +588,52 @@ class DownloadManager:
                 # ydl.params is the very dict we passed in, so editing it here
                 # still reaches the download that follows.
                 self._narrow_subtitle_langs(ydl.params, item)
-            ydl.download([job.url])
+            try:
+                ydl.download([job.url])
+            except Exception as exc:
+                if (not ydl.params.get("external_downloader") or self.cancel_event.is_set()
+                        or not ARIA2_TROUBLE.search(str(exc))):
+                    raise
+                # A site that refuses many connections still gets the file over one.
+                self.logger.warning("aria2 failed for %s, retrying without it: %s", job.url, clean_error(exc))
+                ydl.params.pop("external_downloader", None)
+                ydl.params["continuedl"] = False    # aria2's preallocated .part cannot be resumed
+                ydl.download([job.url])
+            if len(head) <= 1 and config.audio_only and item:
+                self._embed_cover(config, ydl, item, target_dir)
         return "completed"
+
+    def _embed_cover(self, config: DownloadConfig, ydl: Any, item: dict[str, Any], target_dir: Path) -> None:
+        """Put the album cover (else the video still, squared) into a downloaded song.
+
+        Any failure leaves the song as it is: a missing cover must not cost the download.
+        """
+        ffmpeg = find_ffmpeg(config.ffmpeg_path)
+        song = self._prepared_path(ydl, item, target_dir, config.target_ext)
+        if not ffmpeg or config.audio_format not in COVER_FORMATS or not song.is_file():
+            return
+        artist = item.get("artist") or item.get("creator") or item.get("uploader") or ""
+        url = (song_info.cover(artist, item.get("track") or item.get("title") or "", item.get("duration"))
+               or item.get("thumbnail") or "")
+        if not url:
+            return
+        cover = song.with_name(f"{song.stem}.cover.jpg")
+        out = song.with_name(f"{song.stem}.cover-out{song.suffix}")
+        try:
+            with urlopen(Request(url, headers={"User-Agent": song_info.USER_AGENT}), timeout=30) as response:
+                cover.write_bytes(response.read())
+            subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(song), "-i", str(cover),
+                 "-map", "0:a", "-map", "1:v", "-c:a", "copy", "-c:v", "mjpeg",
+                 "-vf", "crop='min(iw,ih)':'min(iw,ih)'", "-disposition:v", "attached_pic",
+                 *(["-id3v2_version", "3"] if song.suffix == ".mp3" else []), str(out)],
+                check=True, capture_output=True, timeout=120, creationflags=NO_WINDOW)
+            os.replace(out, song)
+        except Exception as exc:
+            self.logger.warning("Could not add a cover to %s: %s", song.name, exc)
+        finally:
+            cover.unlink(missing_ok=True)
+            out.unlink(missing_ok=True)
 
     @staticmethod
     def _first_entries(info: Optional[dict[str, Any]], count: int = 2) -> list[dict[str, Any]]:
@@ -711,6 +765,11 @@ class DownloadManager:
             options["ffmpeg_location"] = str(Path(resolved).parent)
         elif config.ffmpeg_path:
             options["ffmpeg_location"] = config.ffmpeg_path
+        aria2 = aria2_setup.find_aria2c()
+        if aria2:
+            # Many connections per file, as aria2 does; without it, yt-dlp's one.
+            options["external_downloader"] = {"default": aria2}
+            options["external_downloader_args"] = {"aria2c": ARIA2_ARGS}
 
         postprocessors: list[dict[str, Any]] = []
         if config.audio_only:

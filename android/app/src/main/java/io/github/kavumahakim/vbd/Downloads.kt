@@ -76,7 +76,11 @@ object Downloads {
     private val lock = Any()
 
     private val DESTINATION = Regex("^\\[download] Destination: (.+)$")
-    private val SPEED = Regex("at\\s+([\\d.]+\\s*[KMGT]?i?B/s)")
+    // yt-dlp's own "at 2.1MiB/s", or aria2's "DL:2.1MiB".
+    private val SPEED = Regex("at\\s+([\\d.]+\\s*[KMGT]?i?B/s)|DL:([\\d.]+[KMGT]?i?B)")
+    /** yt-dlp writes the song's artist, title and length here, for the album cover lookup. */
+    private const val META_FILE = "vbd-meta.txt"
+    private val ARIA2_TROUBLE = Regex("aria2c|external downloader", RegexOption.IGNORE_CASE)
     private val PROCESSING = listOf(
         "[Merger]", "[ExtractAudio]", "[EmbedSubtitle]", "[FixupM3u8]", "[FixupM4a]",
         "[VideoConvertor]", "[Metadata]", "[SubtitlesConvertor]",
@@ -200,6 +204,8 @@ object Downloads {
         val workDir = File(app.cacheDir, "work/$id").apply { deleteRecursively(); mkdirs() }
         var withSubs = job.settings.subtitles && !job.settings.audioOnly
         var withArt = job.settings.audioOnly && job.settings.albumArt && job.settings.audioFormat in Ytdlp.ART_FORMATS
+        // aria2 fetches each file over many connections; a site that refuses them gets yt-dlp's own downloader.
+        var withAria2 = Engine.aria2Ready
         var rateLimitHits = 0
         var retriedAfterUpdate = false
         var note = ""
@@ -207,14 +213,14 @@ object Downloads {
             Engine.await()
             while (true) {
                 if (id in cancelled) return
-                val request = buildRequest(job, workDir, withSubs, withArt)
+                val request = buildRequest(job, workDir, withSubs, withArt, withAria2)
                 try {
                     val response = Engine.usingYtdlp {
                         YoutubeDL.getInstance().execute(request, id.toString()) { progress, eta, line ->
                             onProgress(id, progress, eta, line)
                         }
                     }
-                    finish(job, workDir, response.out, note)
+                    finish(job, workDir, response.out, note, withArt)
                     return
                 } catch (e: YoutubeDL.CanceledException) {
                     setStatus(id, JobStatus.Cancelled)
@@ -233,6 +239,10 @@ object Downloads {
                         withArt && Ytdlp.ART_TROUBLE.containsMatchIn(message) -> {
                             withArt = false
                             note = NOTE_NO_ART
+                            workDir.listFiles()?.forEach { it.deleteRecursively() }
+                        }
+                        withAria2 && ARIA2_TROUBLE.containsMatchIn(message) -> {
+                            withAria2 = false
                             workDir.listFiles()?.forEach { it.deleteRecursively() }
                         }
                         Ytdlp.RATE_LIMITED.containsMatchIn(message) && rateLimitHits < RATE_LIMIT_BACKOFF_S.size -> {
@@ -305,7 +315,7 @@ object Downloads {
                 result.skipped -> { update(job.id) { it.copy(status = JobStatus.Skipped, progress = 1f) }; null }
                 else -> {
                     if (s.skipExisting) archive.appendText("youtube ${result.videoId}\n")
-                    finish(job, workDir, "", NOTE_BACKUP)
+                    finish(job, workDir, "", NOTE_BACKUP, false)
                     null
                 }
             }
@@ -317,7 +327,7 @@ object Downloads {
         }
     }
 
-    private fun buildRequest(job: DownloadJob, workDir: File, withSubs: Boolean, withArt: Boolean): YoutubeDLRequest {
+    private fun buildRequest(job: DownloadJob, workDir: File, withSubs: Boolean, withArt: Boolean, withAria2: Boolean): YoutubeDLRequest {
         val s = job.settings
         val request = YoutubeDLRequest(job.url)
         // A post holding several clips numbers them so they do not overwrite each other.
@@ -334,6 +344,10 @@ object Downloads {
         // pause added seconds before every download started.
         if (job.playlistTitle.isNotEmpty()) request.addOption("--sleep-requests", "0.75")
         request.addOption("--embed-metadata")
+        if (withAria2) {
+            request.addOption("--downloader", "libaria2c.so")
+            request.addOption("--external-downloader-args", "aria2c:-x 16 -s 16 -k 1M")
+        }
         if (s.audioOnly) {
             request.addOption("-f", "ba/b")
             request.addOption("-x")
@@ -345,6 +359,8 @@ object Downloads {
                 request.addOption("--embed-thumbnail")
                 request.addOption("--convert-thumbnails", "jpg")
                 request.addOption("--postprocessor-args", Ytdlp.SQUARE_COVER)
+                request.addCommands(listOf("--print-to-file", "after_move:%(artist,creator,uploader)s\t%(track,title)s\t%(duration)s",
+                    File(workDir, META_FILE).absolutePath))
             }
         } else {
             // Always H.264 in MP4: streams are only merged, never re-encoded.
@@ -384,7 +400,7 @@ object Downloads {
                     status = JobStatus.Downloading,
                     progress = if (progress >= 0) progress / 100f else j.progress,
                     etaSeconds = eta,
-                    speed = SPEED.find(line)?.groupValues?.get(1) ?: j.speed,
+                    speed = SPEED.find(line)?.groupValues?.let { it[1].ifEmpty { it[2] + "/s" } } ?: j.speed,
                     title = j.title.ifBlank { destination?.let(::titleFromPath).orEmpty() },
                 )
             }
@@ -394,11 +410,12 @@ object Downloads {
     private fun titleFromPath(path: String) =
         File(path).nameWithoutExtension.replace(Regex("\\.f\\d+$"), "")
 
-    private fun finish(job: DownloadJob, workDir: File, output: String, note: String) {
+    private fun finish(job: DownloadJob, workDir: File, output: String, note: String, withArt: Boolean) {
         if (job.id in cancelled) return
         val files = workDir.walkTopDown().filter {
-            it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") && ".temp." !in it.name
+            it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") && ".temp." !in it.name && it.name != META_FILE
         }.sortedBy { it.name }.toList()
+        if (withArt && files.size == 1) realCover(job, files.single(), File(workDir, META_FILE))
         if (files.isEmpty()) {
             if ("already been recorded in the archive" in output) {
                 update(job.id) { it.copy(status = JobStatus.Skipped, progress = 1f) }
@@ -416,6 +433,31 @@ object Downloads {
                 status = JobStatus.Done, progress = 1f, files = saved, note = note, speed = "", etaSeconds = -1,
                 title = it.title.ifBlank { files.first().nameWithoutExtension },
             )
+        }
+    }
+
+    /**
+     * Swaps the cover yt-dlp embedded (a video frame) for the real album cover
+     * when one is found. Any failure keeps the song as it is.
+     */
+    private fun realCover(job: DownloadJob, song: File, meta: File) {
+        // Ogg (opus) takes its cover another way; yt-dlp's stays there.
+        if (song.extension !in setOf("mp3", "m4a", "flac") || !meta.isFile) return
+        val (artist, title, duration) = (meta.readLines().firstOrNull().orEmpty().split('\t') + listOf("", "", ""))
+        val url = runCatching { SongInfo.cover(artist, title, duration.toDoubleOrNull()) }.getOrNull() ?: return
+        val cover = File(song.parentFile, "vbd-cover.jpg")
+        val out = File(song.parentFile, "vbd-cover-out.${song.extension}")
+        try {
+            SongInfo.download(url, cover)
+            Ffmpeg.run(app, listOf("-i", song.path, "-i", cover.path, "-map", "0:a", "-map", "1:v", "-c", "copy",
+                "-disposition:v", "attached_pic") + (if (song.extension == "mp3") listOf("-id3v2_version", "3") else emptyList()) +
+                out.path) { job.id in cancelled }
+            // rename(2) replaces the old file in one step, so the song is never missing.
+            if (out.length() > 0) out.renameTo(song)
+        } catch (_: Exception) {
+        } finally {
+            cover.delete()
+            out.delete()
         }
     }
 

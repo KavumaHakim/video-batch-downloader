@@ -139,6 +139,12 @@ import io.github.kavumahakim.vbd.EXTRA_MIME
 import io.github.kavumahakim.vbd.Library
 import io.github.kavumahakim.vbd.Ytdlp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import io.github.kavumahakim.vbd.Lyrics as SongLyrics
+import io.github.kavumahakim.vbd.SongInfo
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.rounded.Lyrics
 
 // ----------------------------------------------------------------- state
 
@@ -331,22 +337,24 @@ fun PlayerScreen(player: Player, ui: PlayerUi, onClose: () -> Unit) {
     }
 
     var showQueue by remember { mutableStateOf(false) }
+    var showLyrics by rememberSaveable { mutableStateOf(false) }
+    val toggleLyrics = { showLyrics = !showLyrics }
     Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxSize()) {
         BoxWithConstraints(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             val wide = maxWidth > maxHeight
             Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
-                PlayerTopBar(ui, onClose = onClose, onQueue = { showQueue = true })
+                PlayerTopBar(ui, onClose = onClose, onQueue = { showQueue = true }, onLyrics = toggleLyrics)
                 if (wide) {
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                            Media(player, ui, onFullscreen = { fullscreen = true })
+                            Media(player, ui, showLyrics, toggleLyrics, onFullscreen = { fullscreen = true })
                         }
                         Spacer(Modifier.width(24.dp))
                         Column(Modifier.weight(1f)) { Controls(player, ui) }
                     }
                 } else {
                     Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        Media(player, ui, onFullscreen = { fullscreen = true })
+                        Media(player, ui, showLyrics, toggleLyrics, onFullscreen = { fullscreen = true })
                     }
                     Controls(player, ui)
                     Spacer(Modifier.height(16.dp))
@@ -358,7 +366,7 @@ fun PlayerScreen(player: Player, ui: PlayerUi, onClose: () -> Unit) {
 }
 
 @Composable
-private fun PlayerTopBar(ui: PlayerUi, onClose: () -> Unit, onQueue: () -> Unit) {
+private fun PlayerTopBar(ui: PlayerUi, onClose: () -> Unit, onQueue: () -> Unit, onLyrics: () -> Unit) {
     val context = LocalContext.current
     Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         FilledTonalIconButton(onClick = onClose) {
@@ -383,12 +391,13 @@ private fun PlayerTopBar(ui: PlayerUi, onClose: () -> Unit, onQueue: () -> Unit)
                 Toast.makeText(context, "No other app can open this file.", Toast.LENGTH_SHORT).show()
             }
         }) { Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open in another app") }
+        if (!ui.video) IconButton(onClick = onLyrics) { Icon(Icons.Rounded.Lyrics, contentDescription = "Lyrics") }
         IconButton(onClick = onQueue) { Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = "Queue") }
     }
 }
 
 @Composable
-private fun Media(player: Player, ui: PlayerUi, onFullscreen: () -> Unit) {
+private fun Media(player: Player, ui: PlayerUi, showLyrics: Boolean, onToggleLyrics: () -> Unit, onFullscreen: () -> Unit) {
     if (ui.video) {
         Box(
             Modifier.fillMaxWidth().aspectRatio(ui.aspect.coerceIn(0.5f, 2.4f), matchHeightConstraintsFirst = ui.aspect < 1f)
@@ -402,9 +411,51 @@ private fun Media(player: Player, ui: PlayerUi, onFullscreen: () -> Unit) {
                     containerColor = Color.Black.copy(alpha = 0.45f), contentColor = Color.White),
             ) { Icon(Icons.Rounded.Fullscreen, contentDescription = "Full screen") }
         }
+    } else if (showLyrics) {
+        LyricsPanel(player, ui, Modifier.fillMaxSize())
     } else {
+        // Tapping the cover turns it over to the lyrics.
         Artwork(ui.artwork, ui.mediaUri, audio = true,
-            modifier = Modifier.fillMaxWidth().widthIn(max = 420.dp).aspectRatio(1f), corner = 36.dp)
+            modifier = Modifier.fillMaxWidth().widthIn(max = 420.dp).aspectRatio(1f).clip(RoundedCornerShape(36.dp))
+                .clickable(onClickLabel = "Show lyrics", onClick = onToggleLyrics), corner = 36.dp)
+    }
+}
+
+/** The song's words; time-stamped ones follow the music, and tapping a line plays from it. */
+@Composable
+private fun LyricsPanel(player: Player, ui: PlayerUi, modifier: Modifier = Modifier) {
+    // null while looking; a result holding null when the song has none.
+    val found by produceState<Result<SongLyrics?>?>(null, ui.title, ui.subtitle) {
+        value = null
+        value = runCatching {
+            withContext(Dispatchers.IO) { SongInfo.lyrics(ui.subtitle, ui.title, ui.duration.takeIf { it > 0 }?.div(1000.0)) }
+        }
+    }
+    val lyrics = found?.getOrNull()
+    val list = rememberLazyListState()
+    val current = lyrics?.lines?.indexOfLast { it.first <= ui.position } ?: -1
+    LaunchedEffect(current) { if (current >= 0) list.animateScrollToItem((current - 2).coerceAtLeast(0)) }
+    Box(modifier, contentAlignment = Alignment.Center) {
+        when {
+            found == null -> CircularProgressIndicator()
+            lyrics == null -> Text("No lyrics found for this song", style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            lyrics.synced -> LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(vertical = 24.dp)) {
+                itemsIndexed(lyrics.lines) { i, (time, words) ->
+                    Text(
+                        words.ifEmpty { "♪" },
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = if (i == current) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                            .clickable { player.seekTo(time) }.padding(horizontal = 8.dp, vertical = 6.dp),
+                    )
+                }
+            }
+            else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 24.dp)) {
+                item { Text(lyrics.plain, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = 8.dp)) }
+            }
+        }
     }
 }
 

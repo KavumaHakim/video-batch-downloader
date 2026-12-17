@@ -1,0 +1,142 @@
+"""The real album cover (iTunes Search API) and lyrics (LRCLIB) for a song.
+
+YouTube gives a video title and a channel; these services want an artist and
+a song name, so the title is cleaned first. Both are free and need no key;
+only the song's artist, title and length are sent. The Android app's
+SongInfo.kt does the same.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Optional
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+USER_AGENT = "VideoBatchDownloader (github.com/kavumahakim)"
+TIMEOUT = 15
+
+# shortcut: in-memory caches for the life of the process, fine for a few hundred songs.
+_covers: dict[str, str] = {}
+_lyrics: dict[str, Optional[dict[str, Any]]] = {}
+
+_TOPIC = re.compile(r"\s*-\s*Topic$|VEVO$|\s+Official$", re.I)
+_NOISE = re.compile(
+    r"\s*[(\[][^)\]]*(official|video|audio|lyric|visuali[sz]er|\bhd\b|4k|\bmv\b|remaster|explicit)[^)\]]*[)\]]",
+    re.I)
+_FEAT = re.compile(r"\s*[(\[]?\s*\b(feat\.?|ft\.?|featuring)\s[^)\]]*[)\]]?", re.I)
+_VERSION = re.compile(r"^(live\b|acoustic|.*\b(remix|mix|edit|version|remaster(ed)?)$)", re.I)
+_LRC_TAG = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)]")
+
+
+def is_video_frame(url: str) -> bool:
+    """A YouTube video still rather than an album cover (YouTube Music's covers live elsewhere)."""
+    return not url or "ytimg.com" in url
+
+
+def clean(artist: str, title: str) -> tuple[str, str]:
+    """The artist and song name a music service would use for a YouTube upload."""
+    topic = artist.strip().lower().endswith("- topic")
+    a = _TOPIC.sub("", artist).strip()
+    t = _NOISE.sub("", title.split(" | ")[0]).strip()
+    # "Song - Live" or "Song - 2011 Remaster" names a version, not an artist.
+    if not topic and " - " in t and not _VERSION.search(t.split(" - ", 1)[1]):
+        a, t = (part.strip() for part in t.split(" - ", 1))
+    t = _NOISE.sub("", _FEAT.sub("", t)).strip().strip("\"'“”")
+    a = re.split(r" & |, | x ", _FEAT.sub("", a))[0].strip()
+    return a, t
+
+
+def parse_lrc(text: str) -> list[tuple[int, str]]:
+    """"[01:02.50] line" → (62500 ms, "line"); a line may carry several tags. Untimed lines are dropped."""
+    out: list[tuple[int, str]] = []
+    for line in text.splitlines():
+        position, times = 0, []
+        while (match := _LRC_TAG.match(line, position)):
+            times.append(int(match[1]) * 60_000 + int(float(match[2]) * 1000))
+            position = match.end()
+        out.extend((ms, line[position:].strip()) for ms in times)
+    return sorted(out, key=lambda pair: pair[0])
+
+
+def _norm(text: str) -> str:
+    return "".join(ch for ch in re.sub(r"\s*[(\[].*?[)\]]", "", text).lower() if ch.isalnum())
+
+
+def _same_name(found: str, wanted: str) -> bool:
+    f, w = _norm(found), _norm(wanted)
+    return bool(f and w) and (f.startswith(w) or w.startswith(f))
+
+
+def _get(url: str) -> Any:
+    with urlopen(Request(url, headers={"User-Agent": USER_AGENT}), timeout=TIMEOUT) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def cover(artist: str, title: str, duration: Optional[float] = None) -> Optional[str]:
+    """The album cover's URL at 1000 px, or None when no release matches closely. Blocking."""
+    a, t = clean(artist, title)
+    if not t:
+        return None
+    key = f"{a}|{t}"
+    if key in _covers:
+        return _covers[key] or None
+    try:
+        results = _get("https://itunes.apple.com/search?" + urlencode(
+            {"media": "music", "entity": "song", "limit": 10, "term": f"{a} {t}".strip()})).get("results") or []
+    except Exception:
+        return None             # offline: ask again next time
+    url = ""
+    for r in results:
+        if (_same_name(r.get("trackName", ""), t) and (not a or _same_name(r.get("artistName", ""), a))
+                and (not duration or abs((r.get("trackTimeMillis") or 0) / 1000 - duration) <= 15)):
+            url = (r.get("artworkUrl100") or "").replace("100x100bb", "1000x1000bb")
+            break
+    _covers[key] = url
+    return url or None
+
+
+def lyrics(artist: str, title: str, duration: Optional[float] = None) -> Optional[dict[str, Any]]:
+    """{"lines": [(ms, text)], "plain": str} from LRCLIB, or None when it has none. Blocking."""
+    a, t = clean(artist, title)
+    if not t:
+        return None
+    key = f"{a}|{t}"
+    if key in _lyrics:
+        return _lyrics[key]
+    query = {"track_name": t, "artist_name": a}
+
+    def has(entry: Any) -> bool:
+        return isinstance(entry, dict) and bool((entry.get("syncedLyrics") or entry.get("plainLyrics") or "").strip())
+
+    try:
+        found = None
+        if duration:
+            # An exact match needs the length; on a miss, search instead.
+            try:
+                found = _get("https://lrclib.net/api/get?" + urlencode({**query, "duration": int(duration)}))
+            except Exception:
+                found = None
+        if not has(found):
+            found = next((e for e in _get("https://lrclib.net/api/search?" + urlencode(query))
+                          if has(e) and (not duration or abs((e.get("duration") or 0) - duration) <= 10)), None)
+    except Exception:
+        return None
+    result = None
+    if found:
+        result = {"lines": parse_lrc(found.get("syncedLyrics") or ""), "plain": found.get("plainLyrics") or ""}
+    _lyrics[key] = result
+    return result
+
+
+if __name__ == "__main__":
+    # Self-check: python song_info.py
+    assert clean("AdeleVEVO", "Adele - Hello (Official Music Video)") == ("Adele", "Hello")
+    assert clean("Some Uploader", "Adele - Hello [Lyrics] | 4K") == ("Adele", "Hello")
+    assert clean("Queen - Topic", "Bohemian Rhapsody - Remastered 2011") == ("Queen", "Bohemian Rhapsody - Remastered 2011")
+    assert clean("Drake", "One Dance (feat. Wizkid & Kyla)") == ("Drake", "One Dance")
+    assert clean("Oasis", "Wonderwall - Live") == ("Oasis", "Wonderwall - Live")
+    assert parse_lrc("[ar:Someone]\n[00:01.50]first\n[00:10.00][01:00.00]chorus\n[00:05.25]") == [
+        (1500, "first"), (5250, ""), (10_000, "chorus"), (60_000, "chorus")]
+    print("ok")

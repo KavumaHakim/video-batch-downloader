@@ -90,6 +90,8 @@ dependencies {
     val ytdl = "0.18.1"
     implementation("io.github.junkfood02.youtubedl-android:library:$ytdl")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$ytdl")
+    implementation("io.github.junkfood02.youtubedl-android:aria2c:$ytdl")
+    testImplementation("junit:junit:4.13.2")
 
     // A second, independent YouTube engine, used when yt-dlp fails on a link.
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1")

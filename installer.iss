@@ -56,6 +56,10 @@ Source: "ffmpeg\ffprobe.exe"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion
 Source: "ffmpeg\LICENSE.txt"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion
 Source: "ffmpeg\README.txt"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "FFMPEG-NOTICE.txt"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion
+; aria2 (GPL v2, its licence beside it) fetches each file over many connections.
+Source: "aria2\aria2c.exe"; DestDir: "{app}\aria2"; Flags: ignoreversion
+Source: "aria2\LICENSE.txt"; DestDir: "{app}\aria2"; Flags: ignoreversion
+Source: "aria2\LICENSE.OpenSSL.txt"; DestDir: "{app}\aria2"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
@@ -72,6 +76,7 @@ Filename: "{app}\{#AppExe}"; Flags: nowait; Check: WizardSilent
 ; Files the app creates next to itself. Downloads are not touched: they go to
 ; a folder under Videos by default, and anywhere the user chose otherwise.
 Type: filesandordirs; Name: "{app}\ffmpeg"
+Type: filesandordirs; Name: "{app}\aria2"
 Type: files; Name: "{app}\download.log"
 Type: files; Name: "{app}\settings.json"
 Type: filesandordirs; Name: "{app}\yt-dlp"

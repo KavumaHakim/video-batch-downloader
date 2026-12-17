@@ -47,6 +47,12 @@ print('FFmpeg ready at', ffmpeg_setup.download_ffmpeg())
     }
 }
 
+# aria2 too: it lets downloads use many connections per file.
+if (-not (Test-Path (Join-Path $PSScriptRoot "aria2\aria2c.exe"))) {
+    Write-Host "Fetching aria2 for the installer" -ForegroundColor Cyan
+    Invoke-Step "uv" @("run", "python", "-c", "import aria2_setup; print('aria2 ready at', aria2_setup.download_aria2())") "aria2 download"
+}
+
 $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
 if (-not $iscc) {
     $iscc = @(

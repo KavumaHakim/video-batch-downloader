@@ -37,6 +37,9 @@ class PlayItem:
     thumbnail: str = ""
     audio_only: bool = False    # stream just the soundtrack
     subtitle: str = ""
+    artist: str = ""           # who made the song, for the cover and lyrics lookups
+    track: str = ""            # the song's own name, when the site gives one apart from the title
+    duration: float = 0.0      # seconds, once a stream is resolved
     # Filled in when a stream is resolved.
     video_url: str = ""
     audio_url: str = ""

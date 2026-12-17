@@ -44,6 +44,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -207,6 +208,7 @@ class PlaybackService : MediaSessionService() {
                 refreshLikeButton(player)
                 saveQueue(player)
                 autoplay(player)
+                upgradeCover(player)
             }
             override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
                 prefetchAhead(player)
@@ -360,6 +362,23 @@ class PlaybackService : MediaSessionService() {
                 .setDurationMs(r.duration?.let { (it * 1000).toLong() } ?: m.durationMs)
                 .build()
             player.replaceMediaItem(i, item.buildUpon().setMediaMetadata(meta).build())
+        }
+        upgradeCover(player)
+    }
+
+    /** Swaps a YouTube video frame for the song's real album cover, when one is found. */
+    private fun upgradeCover(player: Player) {
+        val item = player.currentMediaItem ?: return
+        val song = item.toSong() ?: return
+        if (!SongInfo.isVideoFrame(song.artwork) || song.title.isEmpty() || song.title.startsWith("http")) return
+        scope.launch {
+            val cover = withContext(Dispatchers.IO) { SongInfo.cover(song.artist, song.title, song.durationSec) } ?: return@launch
+            for (i in 0 until player.mediaItemCount) {
+                val it = player.getMediaItemAt(i)
+                if (it.mediaId != item.mediaId) continue
+                val meta = it.mediaMetadata.buildUpon().setArtworkUri(Uri.parse(cover)).build()
+                player.replaceMediaItem(i, it.buildUpon().setMediaMetadata(meta).build())
+            }
         }
     }
 

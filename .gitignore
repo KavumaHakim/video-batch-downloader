@@ -23,8 +23,9 @@ app_customtkinter_backup.py
 build/
 dist/
 
-# Auto-downloaded FFmpeg
+# Auto-downloaded FFmpeg and aria2
 ffmpeg/
+aria2/
 
 # Crash tracebacks written beside the app
 crash.log
