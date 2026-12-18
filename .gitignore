@@ -33,3 +33,4 @@ crash.log
 # Staged build output, used when dist is in use
 build_staging/
 yt-dlp/
+lyrics/

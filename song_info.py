@@ -8,14 +8,20 @@ SongInfo.kt does the same.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import sys
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 USER_AGENT = "VideoBatchDownloader (github.com/kavumahakim)"
 TIMEOUT = 15
+# Found lyrics are kept beside the app (like settings.json) so they still show offline.
+LYRICS_DIR = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+              else Path(__file__).resolve().parent) / "lyrics"
 
 # shortcut: in-memory caches for the life of the process, fine for a few hundred songs.
 _covers: dict[str, str] = {}
@@ -97,6 +103,27 @@ def cover(artist: str, title: str, duration: Optional[float] = None) -> Optional
     return url or None
 
 
+def _lyrics_file(key: str) -> Path:
+    return LYRICS_DIR / (hashlib.sha1(key.encode("utf-8")).hexdigest() + ".json")
+
+
+def _saved_lyrics(key: str) -> Optional[dict[str, str]]:
+    try:
+        saved = json.loads(_lyrics_file(key).read_text(encoding="utf-8"))
+        return saved if saved.get("key") == key else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _save_lyrics(key: str, found: dict[str, Any]) -> None:
+    try:
+        LYRICS_DIR.mkdir(parents=True, exist_ok=True)
+        _lyrics_file(key).write_text(json.dumps({"key": key, "synced": found.get("syncedLyrics") or "",
+                                                  "plain": found.get("plainLyrics") or ""}), encoding="utf-8")
+    except OSError:
+        pass                    # a read-only install folder just means no offline copy
+
+
 def lyrics(artist: str, title: str, duration: Optional[float] = None) -> Optional[dict[str, Any]]:
     """{"lines": [(ms, text)], "plain": str} from LRCLIB, or None when it has none. Blocking."""
     a, t = clean(artist, title)
@@ -104,6 +131,9 @@ def lyrics(artist: str, title: str, duration: Optional[float] = None) -> Optiona
         return None
     key = f"{a}|{t}"
     if key in _lyrics:
+        return _lyrics[key]
+    if (saved := _saved_lyrics(key)):
+        _lyrics[key] = {"lines": parse_lrc(saved.get("synced", "")), "plain": saved.get("plain", "")}
         return _lyrics[key]
     # An empty artist_name is refused by LRCLIB's exact lookup and narrows its search.
     query = {"track_name": t, **({"artist_name": a} if a else {})}
@@ -126,6 +156,7 @@ def lyrics(artist: str, title: str, duration: Optional[float] = None) -> Optiona
         return None
     result = None
     if found:
+        _save_lyrics(key, found)
         result = {"lines": parse_lrc(found.get("syncedLyrics") or ""), "plain": found.get("plainLyrics") or ""}
     _lyrics[key] = result
     return result
@@ -140,4 +171,14 @@ if __name__ == "__main__":
     assert clean("Oasis", "Wonderwall - Live") == ("Oasis", "Wonderwall - Live")
     assert parse_lrc("[ar:Someone]\n[00:01.50]first\n[00:10.00][01:00.00]chorus\n[00:05.25]") == [
         (1500, "first"), (5250, ""), (10_000, "chorus"), (60_000, "chorus")]
+    # Saved lyrics come back without the network.
+    import tempfile
+    from unittest import mock
+    LYRICS_DIR = Path(tempfile.mkdtemp()) / "lyrics"
+    hit = {"syncedLyrics": "[00:01.00]hi", "plainLyrics": "hi"}
+    with mock.patch(f"{__name__}._get", side_effect=lambda url: hit if "/get?" in url else []):
+        assert lyrics("Adele", "Hello", 295) == {"lines": [(1000, "hi")], "plain": "hi"}
+    _lyrics.clear()
+    with mock.patch(f"{__name__}._get", side_effect=OSError("offline")):
+        assert lyrics("AdeleVEVO", "Adele - Hello (Official Music Video)", 295) == {"lines": [(1000, "hi")], "plain": "hi"}
     print("ok")

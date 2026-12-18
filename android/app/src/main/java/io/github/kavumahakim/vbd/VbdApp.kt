@@ -6,6 +6,7 @@ class VbdApp : Application() {
     override fun onCreate() {
         super.onCreate()
         SettingsStore.init(this)
+        SongInfo.lyricsDir = java.io.File(filesDir, "lyrics")
         Downloads.init(this)
         Streams.init(this)
         MusicStore.init(this)

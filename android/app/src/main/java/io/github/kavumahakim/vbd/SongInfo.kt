@@ -7,6 +7,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
@@ -26,6 +27,8 @@ object SongInfo {
     private val covers = ConcurrentHashMap<String, String>()
     private val lyrics = ConcurrentHashMap<String, Lyrics>()
     private val NONE = Lyrics(emptyList(), "")
+    /** Where found lyrics are kept so they still show offline; set by [VbdApp]. */
+    @Volatile var lyricsDir: File? = null
 
     /** A video frame from YouTube, not an album cover; YouTube Music's covers live elsewhere. */
     fun isVideoFrame(url: String) = url.isEmpty() || "ytimg.com" in url
@@ -56,6 +59,7 @@ object SongInfo {
         if (t.isEmpty()) return null
         val key = "$a|$t"
         lyrics[key]?.let { return it.takeIf { it !== NONE } }
+        saved(key)?.let { lyrics[key] = it; return it }
         // An empty artist_name is refused by LRCLIB's exact lookup and narrows its search.
         val q = "track_name=${enc(t)}" + if (a.isEmpty()) "" else "&artist_name=${enc(a)}"
         val found = runCatching {
@@ -66,9 +70,28 @@ object SongInfo {
             exact?.takeIf(::hasLyrics) ?: JSONArray(get("https://lrclib.net/api/search?$q")).objects()
                 .firstOrNull { hasLyrics(it) && (durationSec == null || abs(it.optDouble("duration", 0.0) - durationSec) <= 10) }
         }.getOrElse { return null }
+        found?.let { save(key, it.str("syncedLyrics"), it.str("plainLyrics")) }
         val result = found?.let { Lyrics(parseLrc(it.str("syncedLyrics")), it.str("plainLyrics")) } ?: NONE
         lyrics[key] = result
         return result.takeIf { it !== NONE }
+    }
+
+    private fun lyricsFile(key: String): File? = lyricsDir?.let { dir ->
+        val hash = MessageDigest.getInstance("SHA-1").digest(key.toByteArray()).joinToString("") { "%02x".format(it) }
+        File(dir, "$hash.json")
+    }
+
+    private fun saved(key: String): Lyrics? = runCatching {
+        val o = JSONObject(lyricsFile(key)!!.readText())
+        if (o.str("key") != key) null else Lyrics(parseLrc(o.str("synced")), o.str("plain"))
+    }.getOrNull()
+
+    private fun save(key: String, synced: String, plain: String) {
+        runCatching {
+            val file = lyricsFile(key) ?: return
+            file.parentFile?.mkdirs()
+            file.writeText(JSONObject().put("key", key).put("synced", synced).put("plain", plain).toString())
+        }
     }
 
     /** Saves the picture at [url] to [file]. Blocking. */
