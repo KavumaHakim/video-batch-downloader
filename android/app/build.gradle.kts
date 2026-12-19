@@ -23,8 +23,8 @@ android {
         applicationId = "io.github.kavumahakim.vbd"
         minSdk = 24
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.12.0"
+        versionCode = 5
+        versionName = "0.13.0"
     }
 
     // yt-dlp ships with its own Python and FFmpeg per CPU type, which makes a
@@ -36,7 +36,7 @@ android {
             isEnable = true
             reset()
             include("arm64-v8a", "armeabi-v7a", "x86_64")
-            isUniversalApk = false
+            isUniversalApk = true   // one APK for any phone, for people unsure which to pick
         }
     }
 

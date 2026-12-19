@@ -27,6 +27,8 @@ data class Settings(
     /** Streams.Quality names: what to stream on Wi-Fi and on mobile data. */
     val streamQualityWifi: String = "Normal",
     val streamQualityMobile: String = "DataSaver",
+    /** Show the picture of a streamed video; off plays only its sound. */
+    val streamVideo: Boolean = true,
     /** When the queue runs out, keep going with songs like the last one. */
     val autoplay: Boolean = true,
     /** Put the video's thumbnail into downloaded songs as their cover. */
@@ -87,6 +89,7 @@ object SettingsStore {
             checkAppUpdates = prefs.getBoolean("checkAppUpdates", d.checkAppUpdates),
             streamQualityWifi = prefs.getString("streamQualityWifi", d.streamQualityWifi) ?: d.streamQualityWifi,
             streamQualityMobile = prefs.getString("streamQualityMobile", d.streamQualityMobile) ?: d.streamQualityMobile,
+            streamVideo = prefs.getBoolean("streamVideo", d.streamVideo),
             autoplay = prefs.getBoolean("autoplay", d.autoplay),
             albumArt = prefs.getBoolean("albumArt", d.albumArt),
             themeMode = prefs.getString("themeMode", d.themeMode) ?: d.themeMode,
@@ -121,6 +124,7 @@ object SettingsStore {
             .putBoolean("checkAppUpdates", s.checkAppUpdates)
             .putString("streamQualityWifi", s.streamQualityWifi)
             .putString("streamQualityMobile", s.streamQualityMobile)
+            .putBoolean("streamVideo", s.streamVideo)
             .putBoolean("autoplay", s.autoplay)
             .putBoolean("albumArt", s.albumArt)
             .putString("themeMode", s.themeMode)

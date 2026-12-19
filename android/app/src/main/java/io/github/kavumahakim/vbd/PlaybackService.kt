@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.util.Log
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
@@ -30,6 +31,8 @@ import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -44,6 +47,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -163,6 +169,8 @@ private class RoutingDataSource(private val stream: DataSource, private val loca
 class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     private val main = Handler(Looper.getMainLooper())
+    /** Streamed videos whose picture would not play: they go on as sound only. */
+    private val soundOnly = mutableSetOf<String>()
     /** Songs already given a fresh link after a 403, so one bad song cannot loop. */
     private val relinked = mutableSetOf<String>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -179,7 +187,7 @@ class PlaybackService : MediaSessionService() {
             .setReadTimeoutMs(20_000)
         val resolving = ResolvingDataSource.Factory(http) { spec ->
             val page = Streams.pageUrlOf(spec.uri) ?: return@Factory spec
-            val r = Streams.resolve(page)
+            val r = if (Streams.isVideo(spec.uri)) Streams.resolveVideo(page) else Streams.resolve(page)
             spec.buildUpon().setUri(r.url).setHttpRequestHeaders(r.headers).build()
         }
         val streams = CacheDataSource.Factory()
@@ -190,8 +198,19 @@ class PlaybackService : MediaSessionService() {
         val local = DefaultDataSource.Factory(this)
         val routing = DataSource.Factory { RoutingDataSource(streams.createDataSource(), local.createDataSource()) }
 
+        val defaults = DefaultMediaSourceFactory(routing)
+        // A streamed YouTube video plays its sound and its picture side by side, as a
+        // downloaded one does; with Video off in the player it is sound only.
+        val sources = object : MediaSource.Factory by defaults {
+            override fun createMediaSource(mediaItem: MediaItem): MediaSource {
+                val sound = defaults.createMediaSource(mediaItem)
+                val page = mediaItem.localConfiguration?.uri?.let(Streams::pageUrlOf)
+                if (page == null || !SettingsStore.current.streamVideo || !Backup.handles(page) || page in soundOnly) return sound
+                return MergingMediaSource(sound, defaults.createMediaSource(MediaItem.fromUri(Streams.videoUriFor(page))))
+            }
+        }
         val player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(routing))
+            .setMediaSourceFactory(sources)
             .setAudioAttributes(
                 AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
                 /* handleAudioFocus = */ true,
@@ -209,6 +228,9 @@ class PlaybackService : MediaSessionService() {
                 saveQueue(player)
                 autoplay(player)
                 upgradeCover(player)
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO,
+                        !SettingsStore.current.streamVideo && mediaItem?.toSong() != null).build()
             }
             override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
                 prefetchAhead(player)
@@ -264,6 +286,9 @@ class PlaybackService : MediaSessionService() {
             .build()
         // The heart in the notification follows likes made anywhere in the app.
         scope.launch { MusicStore.liked.collect { refreshLikeButton(player) } }
+        scope.launch {
+            SettingsStore.state.map { it.streamVideo }.distinctUntilChanged().drop(1).collect { on -> switchVideo(player, on) }
+        }
     }
 
     private fun recordIfNew(player: Player) {
@@ -335,6 +360,15 @@ class PlaybackService : MediaSessionService() {
             player.play()
             return
         }
+        // The picture may be what failed: try the song again with sound only before skipping it.
+        if (SettingsStore.current.streamVideo && Backup.handles(page) && soundOnly.add(page)) {
+            Log.w("PlaybackService", "Playing $page as sound only after: ${error.errorCodeName}")
+            val items = (0 until player.mediaItemCount).map(player::getMediaItemAt)
+            player.setMediaItems(items, player.currentMediaItemIndex, player.currentPosition)
+            player.prepare()
+            player.play()
+            return
+        }
         val title = item.mediaMetadata.title?.toString().orEmpty().ifEmpty { "That song" }
         if (player.hasNextMediaItem()) {
             Toast.makeText(this, "Couldn't play “$title” — skipped", Toast.LENGTH_SHORT).show()
@@ -388,6 +422,27 @@ class PlaybackService : MediaSessionService() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = session?.player
         if (player == null || !player.playWhenReady || player.mediaItemCount == 0) stopSelf()
+    }
+
+    /**
+     * Video on or off from the player. Off drops the picture's track, which also stops
+     * its download; on rebuilds the queue, as songs queued while it was off have none.
+     */
+    private fun switchVideo(player: ExoPlayer, on: Boolean) {
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false).build()
+        if (!on) {
+            // Downloaded videos keep their picture: only a streamed one loses it.
+            if (player.currentMediaItem?.toSong() != null) {
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
+            }
+            return
+        }
+        if (player.mediaItemCount == 0 || player.currentMediaItem?.toSong() == null) return
+        val items = (0 until player.mediaItemCount).map(player::getMediaItemAt)
+        player.setMediaItems(items, player.currentMediaItemIndex, player.currentPosition)
+        player.prepare()
     }
 
     override fun onDestroy() {

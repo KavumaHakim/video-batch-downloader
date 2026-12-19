@@ -54,6 +54,12 @@ import androidx.compose.ui.unit.dp
 import io.github.kavumahakim.vbd.MusicStore
 import io.github.kavumahakim.vbd.PlayerConnection
 import io.github.kavumahakim.vbd.Ytdlp
+import io.github.kavumahakim.vbd.Downloads
+import io.github.kavumahakim.vbd.SearchResult
+import io.github.kavumahakim.vbd.SettingsStore
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.MusicNote
 import kotlinx.coroutines.launch
 
 /** One playlist (or Liked songs): play it, shuffle it, and tidy its songs. */
@@ -126,6 +132,29 @@ fun PlaylistScreen(id: String, snackbar: SnackbarHostState, onBack: () -> Unit, 
                             enabled = songs.isNotEmpty(),
                         ) {
                             Icon(Icons.Rounded.Shuffle, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Shuffle")
+                        }
+                        Box {
+                            var downloadMenu by remember { mutableStateOf(false) }
+                            FilledTonalButton(onClick = { downloadMenu = true }, enabled = songs.isNotEmpty()) {
+                                Icon(Icons.Rounded.Download, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Download")
+                            }
+                            DropdownMenu(expanded = downloadMenu, onDismissRequest = { downloadMenu = false }) {
+                                listOf(true to "All as audio", false to "All as video").forEach { (audio, label) ->
+                                    DropdownMenuItem(
+                                        text = { Text(label) },
+                                        leadingIcon = { Icon(if (audio) Icons.Rounded.MusicNote else Icons.Rounded.Movie, null) },
+                                        onClick = {
+                                            downloadMenu = false
+                                            Downloads.addSearchResults(
+                                                songs.map { SearchResult(it.title, it.pageUrl, it.artist, it.durationSec, null, it.artwork) },
+                                                SettingsStore.current.copy(audioOnly = audio),
+                                                playlistTitle = playlist.name,
+                                            )
+                                            say("Downloading ${songs.size} ${if (songs.size == 1) "song" else "songs"}")
+                                        },
+                                    )
+                                }
+                            }
                         }
                     }
                 }

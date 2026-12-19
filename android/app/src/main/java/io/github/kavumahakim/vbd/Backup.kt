@@ -101,6 +101,14 @@ object Backup {
         return info to audio
     }
 
+    /** The best H.264 video-only stream up to [cap] lines tall, to play beside [playerAudio]'s sound. Blocking. */
+    fun playerVideo(url: String, cap: Int): VideoStream {
+        init()
+        val info = StreamInfo.getInfo(ServiceList.YouTube, resolve(url))
+        return bestVideo(info.videoOnlyStreams.filter(::plainHttp), cap)
+            ?: throw IOException("NewPipe found no H.264 video stream")
+    }
+
     /** The User-Agent googlevideo expects for a link NewPipe found. */
     fun userAgent(streamUrl: String): String = userAgentFor(streamUrl)
 

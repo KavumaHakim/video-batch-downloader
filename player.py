@@ -23,8 +23,8 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaFormat, QMediaMetaData, QMe
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMenu,
-    QPushButton, QSizePolicy, QSlider, QStackedWidget, QStyle, QStyleOptionSlider, QToolButton, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMenu,
+    QPlainTextEdit, QPushButton, QSizePolicy, QSlider, QStackedWidget, QStyle, QStyleOptionSlider, QToolButton, QVBoxLayout, QWidget,
 )
 
 from downloader import best_thumbnail, yt_dlp
@@ -343,6 +343,112 @@ class SeekSlider(QSlider):
 
     def wheelEvent(self, event: Any) -> None:
         event.ignore()      # scrolling past it must not scrub the video
+
+
+class LyricsEditor(QDialog):
+    """The user's own lyrics for a song: type or paste the words, then time them
+    with Tap along (tap as each line starts while the song plays) or Stamp line."""
+
+    def __init__(self, window: "PlayerWindow", item: PlayItem, text: str) -> None:
+        super().__init__(window)
+        self.window_, self.item = window, item
+        self.tapping = False
+        self.setWindowTitle(f"Lyrics · {item.title}")
+        self.resize(540, 580)
+        layout = QVBoxLayout(self)
+        hint = QLabel("One line per lyric line. Tap along plays the song from the start: press Space (or Tap) "
+                      "as each line starts and its time is recorded. Stamp line (Ctrl+Enter) times just the "
+                      "line the cursor is on. Save with no text to go back to the lyrics found online.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.edit = QPlainTextEdit(text)
+        layout.addWidget(self.edit, 1)
+        buttons = QHBoxLayout()
+        play = QPushButton("Play / pause")
+        play.clicked.connect(window.toggle_play)
+        back = QPushButton("Back 3 s")
+        back.clicked.connect(lambda: window._skip(-3000))
+        self.stamp_btn = QPushButton("Stamp line")
+        self.stamp_btn.setShortcut(QKeySequence("Ctrl+Return"))
+        self.stamp_btn.clicked.connect(self._stamp)
+        self.tap_btn = QPushButton("Tap along")
+        self.tap_btn.clicked.connect(self._tap)
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.clicked.connect(self._stop_tapping)
+        self.stop_btn.hide()
+        save = QPushButton("Save")
+        save.setAutoDefault(False)
+        save.clicked.connect(self._save)
+        cancel = QPushButton("Cancel")
+        cancel.setAutoDefault(False)
+        cancel.clicked.connect(self.reject)
+        for button in (play, back, self.stamp_btn, self.tap_btn, self.stop_btn):
+            button.setAutoDefault(False)
+            buttons.addWidget(button)
+        buttons.addStretch(1)
+        buttons.addWidget(save)
+        buttons.addWidget(cancel)
+        layout.addLayout(buttons)
+
+    def _tap(self) -> None:
+        if not self.tapping:
+            # Start a run: from the first line, with the song from its start.
+            self.tapping = True
+            self.edit.setReadOnly(True)
+            self.tap_btn.setText("Tap (Space)")
+            self.stop_btn.show()
+            self._select_line(self._next_words(0))
+            self.window_._seek_to(0)
+            if self.window_.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                self.window_.toggle_play()
+            self.tap_btn.setFocus()         # a focused button clicks on Space
+            return
+        at = self._stamp()
+        at = self._next_words(at)
+        if at >= len(self.edit.toPlainText()):
+            self._stop_tapping()
+        else:
+            self._select_line(at)
+
+    def _stop_tapping(self) -> None:
+        self.tapping = False
+        self.edit.setReadOnly(False)
+        self.tap_btn.setText("Tap along")
+        self.stop_btn.hide()
+
+    def _next_words(self, at: int) -> int:
+        """The start of the first line from at that has words, skipping blank ones."""
+        text = self.edit.toPlainText()
+        while at < len(text) and text[at] == "\n":
+            at += 1
+        return at
+
+    def _select_line(self, at: int) -> None:
+        """Highlights the line that the next tap will time."""
+        cursor = self.edit.textCursor()
+        cursor.setPosition(at)
+        cursor.movePosition(cursor.MoveOperation.EndOfBlock, cursor.MoveMode.KeepAnchor)
+        self.edit.setTextCursor(cursor)
+        self.edit.centerCursor()
+
+    def _stamp(self) -> int:
+        cursor = self.edit.textCursor()
+        text, at = song_info.stamp_line(self.edit.toPlainText(), cursor.selectionStart(),
+                                        self.window_.player.position())
+        self.edit.setPlainText(text)
+        cursor = self.edit.textCursor()
+        cursor.setPosition(at)
+        self.edit.setTextCursor(cursor)
+        if not self.tapping:
+            self.edit.setFocus()
+        return at
+
+    def _save(self) -> None:
+        artist, title, _ = self.window_._song_name(self.item)
+        song_info.save_own(artist, title, self.edit.toPlainText())
+        if self.window_.current is self.item:
+            self.window_._fetch_lyrics(self.item)
+        self.accept()
 
 
 class ArtView(QWidget):
@@ -681,6 +787,9 @@ class PlayerWindow(QWidget):
         self.lyrics_btn = self._text_button("Lyrics", "Show the song's lyrics (Y)")
         self.lyrics_btn.setCheckable(True)
         self.lyrics_btn.toggled.connect(self._set_lyrics)
+        self.edit_lyrics_btn = self._text_button("Edit", "Add or time this song's lyrics yourself")
+        self.edit_lyrics_btn.clicked.connect(self._edit_lyrics)
+        self.edit_lyrics_btn.hide()
         self.speed_btn = self._text_button(speed_label(1.0), "Playback speed")
         speed_menu = QMenu(self.speed_btn)
         for rate in SPEEDS:
@@ -703,7 +812,7 @@ class PlayerWindow(QWidget):
         self.queue_btn.toggled.connect(self._toggle_queue)
         self.full_btn = self._icon_button("full", "Fullscreen (F)")
         self.full_btn.clicked.connect(self.toggle_fullscreen)
-        for widget in (self.download_btn, self.lyrics_btn, self.shuffle_btn, self.repeat_btn, self.speed_btn,
+        for widget in (self.download_btn, self.lyrics_btn, self.edit_lyrics_btn, self.shuffle_btn, self.repeat_btn, self.speed_btn,
                        self.mute_btn, self.volume, self.queue_btn, self.full_btn):
             bar.addWidget(widget)
         cl.addLayout(bar)
@@ -1350,6 +1459,7 @@ class PlayerWindow(QWidget):
             show_video = False
         lyrics = self._lyrics_on and item.is_audio and not self.art.message
         self.stack.setCurrentWidget(self.video if show_video else self.lyrics_view if lyrics else self.art)
+        self.edit_lyrics_btn.setVisible(bool(lyrics))
 
     # ------------------------------------------------------ cover and lyrics
     def _look_up(self, token: int, work: Callable[[], Any], done: Callable[[int, Any], None]) -> None:
@@ -1403,6 +1513,16 @@ class PlayerWindow(QWidget):
             return                  # the stream's title and artist arrive with it; asked again then
         artist, title, duration = self._song_name(item)
         self._look_up(self._lyrics_token, lambda: song_info.lyrics(artist, title, duration), self._lyrics_found)
+
+    def _edit_lyrics(self) -> None:
+        item = self.current
+        if item is None or (item.is_stream and not item.resolved):
+            return
+        artist, title, duration = self._song_name(item)
+        # The lookup is cached by now (or quickly answers None offline), so this doesn't wait on the network long.
+        editor = LyricsEditor(self, item, song_info.as_text(song_info.lyrics(artist, title, duration)))
+        editor.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        editor.show()
 
     def _lyric_clicked(self, row: QListWidgetItem) -> None:
         """Clicking a time-stamped line plays from it."""

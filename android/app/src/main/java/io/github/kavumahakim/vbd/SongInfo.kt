@@ -8,6 +8,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
@@ -94,6 +95,52 @@ object SongInfo {
         }
     }
 
+    /** Keeps the user's own lyrics for the song ahead of LRCLIB's; blank text goes back to LRCLIB's. Blocking. */
+    fun saveOwn(artist: String, title: String, text: String) {
+        val (a, t) = clean(artist, title)
+        if (t.isEmpty()) return
+        val key = "$a|$t"
+        lyrics.remove(key)
+        if (text.isBlank()) {
+            lyricsFile(key)?.delete()
+            return
+        }
+        val plain = text.lines().joinToString("\n") { it.replace(TAG_RUN, "").trim() }
+        val synced = if (parseLrc(text).isNotEmpty()) text else ""
+        save(key, synced, plain)
+        lyrics[key] = Lyrics(parseLrc(synced), plain)
+    }
+
+    /** 62 500 → "[01:02.50]". */
+    fun lrcStamp(ms: Long): String {
+        val cs = maxOf(0L, ms) / 10
+        return String.format(Locale.ROOT, "[%02d:%02d.%02d]", cs / 6000, cs / 100 % 60, cs % 100)
+    }
+
+    /** Lyrics as editable text: one "[mm:ss.xx] words" line each when timed, else the plain words. */
+    fun asText(l: Lyrics?): String = when {
+        l == null -> ""
+        l.synced -> l.lines.joinToString("\n") { "${lrcStamp(it.first)} ${it.second}".trimEnd() }
+        else -> l.plain
+    }
+
+    /** Puts the time [ms] at the start of the [cursor]'s line (replacing any there); returns the text and the next line's start. */
+    fun stampLine(text: String, cursor: Int, ms: Long): Pair<String, Int> {
+        val start = text.lastIndexOf('\n', cursor - 1) + 1
+        val end = text.indexOf('\n', start).let { if (it < 0) text.length else it }
+        val line = "${lrcStamp(ms)} ${text.substring(start, end).replace(TAG_RUN, "").trim()}".trimEnd()
+        val out = text.substring(0, start) + line + text.substring(end)
+        val after = start + line.length
+        return out to if (after < out.length) after + 1 else after
+    }
+
+    /** The start of the first line from [at] that has words, skipping blank ones. */
+    fun nextWords(text: String, at: Int): Int {
+        var i = at
+        while (i < text.length && text[i] == '\n') i++
+        return i
+    }
+
     /** Saves the picture at [url] to [file]. Blocking. */
     fun download(url: String, file: File): File {
         val conn = open(url)
@@ -114,7 +161,8 @@ object SongInfo {
     )
     private val FEAT = Regex("\\s*[(\\[]?\\s*\\b(feat\\.?|ft\\.?|featuring)\\s[^)\\]]*[)\\]]?", RegexOption.IGNORE_CASE)
     private val VERSION = Regex("^(live\\b|acoustic|.*\\b(remix|mix|edit|version|remaster(ed)?)$)", RegexOption.IGNORE_CASE)
-    private val LRC_TAG =Regex("\\[(\\d+):(\\d+(?:\\.\\d+)?)]")
+    private val TAG_RUN = Regex("^\\s*(\\[[^\\]]*]\\s*)+")
+    private val LRC_TAG = Regex("\\[(\\d+):(\\d+(?:\\.\\d+)?)]")
 
     /**
      * The artist and song title a music service would use. YouTube titles are

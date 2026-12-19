@@ -115,9 +115,11 @@ object Downloads {
         return links.size
     }
 
-    fun addSearchResults(results: List<SearchResult>, settings: Settings) {
+    /** [playlistTitle] files them in that playlist's folder, when Settings keeps playlists apart. */
+    fun addSearchResults(results: List<SearchResult>, settings: Settings, playlistTitle: String = "") {
         val jobs = results.map {
-            DownloadJob(ids.getAndIncrement(), it.url, settings, title = it.title, thumbnail = it.thumbnail)
+            DownloadJob(ids.getAndIncrement(), it.url, settings, title = it.title, thumbnail = it.thumbnail,
+                playlistTitle = playlistTitle)
         }
         _jobs.update { it + jobs }
         if (jobs.isNotEmpty()) kick()

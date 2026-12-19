@@ -143,6 +143,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import io.github.kavumahakim.vbd.Lyrics as SongLyrics
 import io.github.kavumahakim.vbd.SongInfo
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.VideocamOff
+import androidx.media3.common.C
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.rounded.Lyrics
 
@@ -193,7 +196,8 @@ data class PlayerUi(
                 artwork = meta.artworkUri?.toString().orEmpty(),
                 mediaUri = item?.mediaId.orEmpty(),
                 mime = mime,
-                video = size.width > 0 || (meta.mediaType == MediaMetadata.MEDIA_TYPE_VIDEO && !mime.startsWith("audio/")
+                // A streamed video's picture counts only while its track plays (Video can be switched off).
+                video = (size.width > 0 && p.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) || (meta.mediaType == MediaMetadata.MEDIA_TYPE_VIDEO && !mime.startsWith("audio/")
                     && meta.extras?.getString(EXTRA_PAGE).isNullOrEmpty()),
                 aspect = if (size.width > 0 && size.height > 0) size.width * size.pixelWidthHeightRatio / size.height else 16f / 9f,
                 index = p.currentMediaItemIndex,
@@ -378,6 +382,11 @@ private fun PlayerTopBar(ui: PlayerUi, onClose: () -> Unit, onQueue: () -> Unit,
             if (ui.count > 1) Text("${ui.index + 1} of ${ui.count}", style = MaterialTheme.typography.labelLarge)
         }
         if (ui.streaming) {
+            val settings by SettingsStore.state.collectAsState()
+            IconButton(onClick = { SettingsStore.update { it.copy(streamVideo = !it.streamVideo) } }) {
+                Icon(if (settings.streamVideo) Icons.Rounded.Videocam else Icons.Rounded.VideocamOff,
+                    contentDescription = if (settings.streamVideo) "Video on: tap for sound only" else "Sound only: tap for video")
+            }
             DownloadButton(ui)
             DownloadCurrent(ui)
         } else IconButton(onClick = {
@@ -424,8 +433,10 @@ private fun Media(player: Player, ui: PlayerUi, showLyrics: Boolean, onToggleLyr
 /** The song's words; time-stamped ones follow the music, and tapping a line plays from it. */
 @Composable
 private fun LyricsPanel(player: Player, ui: PlayerUi, modifier: Modifier = Modifier) {
+    var version by remember { mutableStateOf(0) }     // bumped when the user saves their own
+    var editing by remember { mutableStateOf(false) }
     // null while looking; a result holding null when the song has none.
-    val found by produceState<Result<SongLyrics?>?>(null, ui.title, ui.subtitle) {
+    val found by produceState<Result<SongLyrics?>?>(null, ui.title, ui.subtitle, version) {
         value = null
         value = runCatching {
             withContext(Dispatchers.IO) { SongInfo.lyrics(ui.subtitle, ui.title, ui.duration.takeIf { it > 0 }?.div(1000.0)) }
@@ -455,6 +466,17 @@ private fun LyricsPanel(player: Player, ui: PlayerUi, modifier: Modifier = Modif
             else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 24.dp)) {
                 item { Text(lyrics.plain, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = 8.dp)) }
             }
+        }
+        if (found != null) {
+            TextButton(onClick = { editing = true }, modifier = Modifier.align(Alignment.BottomEnd)) {
+                Text(if (lyrics == null) "Add lyrics" else "Edit lyrics")
+            }
+        }
+    }
+    if (editing) {
+        LyricsEditor(player, ui, SongInfo.asText(lyrics)) { saved ->
+            editing = false
+            if (saved) version++
         }
     }
 }

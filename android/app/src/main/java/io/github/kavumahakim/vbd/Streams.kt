@@ -24,6 +24,7 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.StreamInfo
+import org.schabi.newpipe.extractor.stream.VideoStream
 
 /**
  * Turns a page link (or a yt-dlp search such as ytsearch1:artist title) into
@@ -36,6 +37,7 @@ import org.schabi.newpipe.extractor.stream.StreamInfo
  */
 object Streams {
     const val SCHEME = "vbdstream"
+    private const val VIDEO = "video"
     private const val TAG = "Streams"
     private const val EXPIRY_MARGIN_MS = 30L * 60 * 1000
     private const val FALLBACK_LIFETIME_MS = 2L * 60 * 60 * 1000
@@ -79,6 +81,9 @@ object Streams {
     private lateinit var app: Context
     private lateinit var prefs: SharedPreferences
     private val links = ConcurrentHashMap<String, Resolved>()
+    // shortcut: video links live in memory only and are looked up once per song; persist them like
+    // links if starting a video after a restart feels slow.
+    private val videoLinks = ConcurrentHashMap<String, Resolved>()
     private val inflight = ConcurrentHashMap<String, Lookup>()
     /** Keys of the songs the player will reach next; older prefetches are dropped. */
     @Volatile private var wanted: Set<String> = emptySet()
@@ -116,6 +121,12 @@ object Streams {
     fun uriFor(pageUrl: String): Uri =
         Uri.Builder().scheme(SCHEME).authority("track").appendQueryParameter("u", pageUrl).build()
 
+    /** The picture of a streamed YouTube video, played beside its sound from [uriFor]. */
+    fun videoUriFor(pageUrl: String): Uri =
+        Uri.Builder().scheme(SCHEME).authority(VIDEO).appendQueryParameter("u", pageUrl).build()
+
+    fun isVideo(uri: Uri) = uri.scheme == SCHEME && uri.authority == VIDEO
+
     fun pageUrlOf(uri: Uri?): String? =
         if (uri?.scheme == SCHEME) uri.getQueryParameter("u") else null
 
@@ -135,6 +146,7 @@ object Streams {
     /** The media cache's key: the song and its pinned quality, not the expiring URL. */
     fun cacheKey(uri: Uri): String {
         val page = pageUrlOf(uri) ?: return uri.toString()
+        if (isVideo(uri)) return "$VIDEO${videoCap()}|$page"
         return "${qualityFor(page).name}|$page"
     }
 
@@ -201,8 +213,32 @@ object Streams {
         }
     }
 
+    /** Video lines: 720 on Wi-Fi, 360 on mobile data, so the picture costs little there. */
+    private fun videoCap(): Int = if (metered()) 360 else 720
+
+    /** The video-only link for a YouTube page, to play beside its sound. Blocking: the player's loader thread. */
+    fun resolveVideo(pageUrl: String): Resolved {
+        val cap = videoCap()
+        val key = "$cap|$pageUrl"
+        videoLinks[key]?.takeIf { it.expiresAt > System.currentTimeMillis() }?.let { return it }
+        val resolved = try {
+            val video = newPipePool.submit<VideoStream> {
+                Backup.playerVideo(pageUrl, cap)
+            }.get(NEWPIPE_LIMIT_S, TimeUnit.SECONDS)
+            Resolved(video.content, mapOf("User-Agent" to Backup.userAgent(video.content)), expiresAt(video.content),
+                "", "", null, "", pageUrl)
+        } catch (e: Exception) {
+            Log.w(TAG, "NewPipe found no video for $pageUrl, trying yt-dlp: ${(e.cause ?: e).message}")
+            ytdlpLookup(pageUrl, "bv*[vcodec^=avc1][height<=$cap][protocol^=http]/bv*[ext=mp4][height<=$cap][protocol^=http]",
+                wantVideo = true)
+        }
+        videoLinks[key] = resolved
+        return resolved
+    }
+
     /** Forget a link that stopped working (HTTP 403 once YouTube expires it early). */
     fun invalidate(pageUrl: String) {
+        videoLinks.keys.removeIf { it.endsWith("|$pageUrl") }
         val key = "${qualityFor(pageUrl).name}|$pageUrl"
         links.remove(key)
         prefs.edit().remove(key).apply()
@@ -218,7 +254,7 @@ object Streams {
         // YouTube links go to NewPipe first: it runs in-process and answers in about
         // a second, where yt-dlp needs several just to start Python.
         val resolved = (if (Backup.handles(pageUrl)) newPipeLookup(pageUrl, quality) else null)
-            ?: ytdlpLookup(pageUrl, quality)
+            ?: ytdlpLookup(pageUrl, quality.format)
         val took = SystemClock.elapsedRealtime() - started
         _lastLookupMs.value = took
         Log.i(TAG, "Looked up $pageUrl in $took ms")
@@ -255,10 +291,10 @@ object Streams {
         Log.w(TAG, "NewPipe could not look up $pageUrl, trying yt-dlp: $reason")
         null
     }
-    private fun ytdlpLookup(pageUrl: String, quality: Quality): Resolved {
+    private fun ytdlpLookup(pageUrl: String, format: String, wantVideo: Boolean = false): Resolved {
         runBlocking { Engine.await() }
         val request = YoutubeDLRequest(pageUrl)
-            .addOption("-f", quality.format)
+            .addOption("-f", format)
             .addOption("-j")
             .addOption("--no-playlist")
             .addOption("--no-warnings")
@@ -272,11 +308,11 @@ object Streams {
         val line = out.lines().lastOrNull { it.startsWith("{") } ?: throw IOException("yt-dlp found no stream")
         val info = JSONObject(line)
         // A merged format carries its parts in requested_formats; take the audio one.
-        val format = info.optJSONArray("requested_formats")?.objects()
-            ?.firstOrNull { it.str("vcodec") == "none" } ?: info
-        val url = format.str("url").ifEmpty { info.str("url") }
+        val chosen = info.optJSONArray("requested_formats")?.objects()
+            ?.firstOrNull { (it.str("vcodec") == "none") != wantVideo } ?: info
+        val url = chosen.str("url").ifEmpty { info.str("url") }
         if (url.isEmpty()) throw IOException("yt-dlp found no playable stream")
-        val headersJson = format.optJSONObject("http_headers") ?: info.optJSONObject("http_headers")
+        val headersJson = chosen.optJSONObject("http_headers") ?: info.optJSONObject("http_headers")
         val headers = headersJson?.keys()?.asSequence()?.associateWith { headersJson.optString(it) }.orEmpty()
         return Resolved(
             url = url,

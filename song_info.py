@@ -34,6 +34,7 @@ _NOISE = re.compile(
 _FEAT = re.compile(r"\s*[(\[]?\s*\b(feat\.?|ft\.?|featuring)\s[^)\]]*[)\]]?", re.I)
 _VERSION = re.compile(r"^(live\b|acoustic|.*\b(remix|mix|edit|version|remaster(ed)?)$)", re.I)
 _LRC_TAG = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)]")
+_LRC_TAG_RUN = re.compile(r"^\s*(\[[^\]]*]\s*)+")
 
 
 def is_video_frame(url: str) -> bool:
@@ -64,6 +65,32 @@ def parse_lrc(text: str) -> list[tuple[int, str]]:
             position = match.end()
         out.extend((ms, line[position:].strip()) for ms in times)
     return sorted(out, key=lambda pair: pair[0])
+
+
+def lrc_stamp(ms: int) -> str:
+    """62500 → "[01:02.50]"."""
+    cs = max(0, ms) // 10
+    return f"[{cs // 6000:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}]"
+
+
+def as_text(found: Optional[dict[str, Any]]) -> str:
+    """Lyrics as editable text: one "[mm:ss.xx] words" line each when timed, else the plain words."""
+    if not found:
+        return ""
+    if found["lines"]:
+        return "\n".join(f"{lrc_stamp(ms)} {words}".rstrip() for ms, words in found["lines"])
+    return found["plain"]
+
+
+def stamp_line(text: str, cursor: int, ms: int) -> tuple[str, int]:
+    """Puts the time ms at the start of the cursor's line (replacing any there) and moves to the next line."""
+    start = text.rfind("\n", 0, cursor) + 1
+    end = text.find("\n", start)
+    end = len(text) if end < 0 else end
+    line = f"{lrc_stamp(ms)} {_LRC_TAG_RUN.sub('', text[start:end]).strip()}".rstrip()
+    text = text[:start] + line + text[end:]
+    after = start + len(line)
+    return text, min(after + 1, len(text)) if after < len(text) else after
 
 
 def _norm(text: str) -> str:
@@ -124,6 +151,22 @@ def _save_lyrics(key: str, found: dict[str, Any]) -> None:
         pass                    # a read-only install folder just means no offline copy
 
 
+def save_own(artist: str, title: str, text: str) -> None:
+    """Keeps the user's own lyrics for the song ahead of LRCLIB's; empty text goes back to LRCLIB's."""
+    a, t = clean(artist, title)
+    if not t:
+        return
+    key = f"{a}|{t}"
+    _lyrics.pop(key, None)
+    if not text.strip():
+        _lyrics_file(key).unlink(missing_ok=True)
+        return
+    plain = "\n".join(_LRC_TAG_RUN.sub("", line).strip() for line in text.splitlines())
+    synced = text if parse_lrc(text) else ""
+    _save_lyrics(key, {"syncedLyrics": synced, "plainLyrics": plain})
+    _lyrics[key] = {"lines": parse_lrc(synced), "plain": plain}
+
+
 def lyrics(artist: str, title: str, duration: Optional[float] = None) -> Optional[dict[str, Any]]:
     """{"lines": [(ms, text)], "plain": str} from LRCLIB, or None when it has none. Blocking."""
     a, t = clean(artist, title)
@@ -171,6 +214,9 @@ if __name__ == "__main__":
     assert clean("Oasis", "Wonderwall - Live") == ("Oasis", "Wonderwall - Live")
     assert parse_lrc("[ar:Someone]\n[00:01.50]first\n[00:10.00][01:00.00]chorus\n[00:05.25]") == [
         (1500, "first"), (5250, ""), (10_000, "chorus"), (60_000, "chorus")]
+    assert lrc_stamp(62_500) == "[01:02.50]" and lrc_stamp(59_999) == "[00:59.99]"
+    assert stamp_line("one\n[00:09.00] two\nthree", 0, 1000) == ("[00:01.00] one\n[00:09.00] two\nthree", 15)
+    assert stamp_line("[00:01.00] one\n[00:09.00] two", 16, 4200) == ("[00:01.00] one\n[00:04.20] two", 29)
     # Saved lyrics come back without the network.
     import tempfile
     from unittest import mock
@@ -181,4 +227,10 @@ if __name__ == "__main__":
     _lyrics.clear()
     with mock.patch(f"{__name__}._get", side_effect=OSError("offline")):
         assert lyrics("AdeleVEVO", "Adele - Hello (Official Music Video)", 295) == {"lines": [(1000, "hi")], "plain": "hi"}
+        save_own("Adele", "Hello", "[00:02.00] mine\nuntimed")
+        _lyrics.clear()
+        assert lyrics("Adele", "Hello", 295) == {"lines": [(2000, "mine")], "plain": "mine\nuntimed"}
+        assert as_text(lyrics("Adele", "Hello")) == "[00:02.00] mine"
+        save_own("Adele", "Hello", "")
+        assert lyrics("Adele", "Hello", 295) is None      # offline, and back to LRCLIB's
     print("ok")
