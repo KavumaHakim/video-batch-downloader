@@ -18,7 +18,7 @@ data class Settings(
     val playlistLimit: Int = 0,
     val playlistFolders: Boolean = true,
     val skipExisting: Boolean = true,
-    val workers: Int = 2,
+    val workers: Int = 3,
     val spotifySource: String = "ytsearch",
     val searchSite: String = "ytmusic",
     val autoUpdate: Boolean = true,

@@ -2,6 +2,7 @@ package io.github.kavumahakim.vbd
 
 import android.content.Context
 import android.os.SystemClock
+import android.util.Log
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -212,6 +213,15 @@ object Downloads {
         var retriedAfterUpdate = false
         var note = ""
         try {
+            // YouTube without subtitles goes to NewPipe first: yt-dlp spends many seconds
+            // starting Python and reading the page before the first byte arrives.
+            if (!withSubs && Backup.handles(job.url)) {
+                Engine.await()      // it unpacks FFmpeg too
+                runBackup(job, workDir, "", first = true) ?: return
+                if (id in cancelled) return
+                workDir.listFiles()?.forEach { it.deleteRecursively() }
+                update(id) { it.copy(status = JobStatus.Starting, progress = 0f, speed = "") }
+            }
             Engine.await()
             while (true) {
                 if (id in cancelled) return
@@ -284,11 +294,11 @@ object Downloads {
     }
 
     /**
-     * Try the job with the backup engine after yt-dlp failed. Returns null when
-     * it finished the job (or was cancelled), else the message to show:
+     * Try the job with NewPipe, either [first] or after yt-dlp failed. Returns null
+     * when it finished the job (or was cancelled), else the message to show:
      * yt-dlp's, with the backup's reason added.
      */
-    private fun runBackup(job: DownloadJob, workDir: File, ytdlpError: String): String? {
+    private fun runBackup(job: DownloadJob, workDir: File, ytdlpError: String, first: Boolean = false): String? {
         if (!Backup.handles(job.url)) return ytdlpError
         setStatus(job.id, JobStatus.Starting)
         val s = job.settings
@@ -311,19 +321,21 @@ object Downloads {
                     }
                 },
                 isCancelled = { job.id in cancelled },
+                strict = first,
             )
             when {
                 job.id in cancelled -> null
                 result.skipped -> { update(job.id) { it.copy(status = JobStatus.Skipped, progress = 1f) }; null }
                 else -> {
                     if (s.skipExisting) archive.appendText("youtube ${result.videoId}\n")
-                    finish(job, workDir, "", NOTE_BACKUP, false)
+                    finish(job, workDir, "", if (first) "" else NOTE_BACKUP, false)
                     null
                 }
             }
         } catch (e: Backup.Cancelled) {
             null
         } catch (e: Exception) {
+            if (first) Log.w("Downloads", "NewPipe could not fetch ${job.url}, trying yt-dlp: ${e.message}")
             if (job.id in cancelled) null
             else "$ytdlpError  (backup downloader: ${e.message ?: e.javaClass.simpleName})"
         }
@@ -351,7 +363,7 @@ object Downloads {
             request.addOption("--downloader", "libaria2c.so")
         }
         if (s.audioOnly) {
-            request.addOption("-f", "ba/b")
+            request.addOption("-f", Ytdlp.audioFormatFor(s.audioFormat))
             request.addOption("-x")
             request.addOption("--audio-format", s.audioFormat)
             if (s.audioFormat !in Ytdlp.LOSSLESS_AUDIO) request.addOption("--audio-quality", "${s.audioQuality}K")

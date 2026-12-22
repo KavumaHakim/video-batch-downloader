@@ -15,6 +15,11 @@ class SongInfoTest {
         assertEquals(false, Backup.handlesPlaylist("https://www.youtube.com/watch?v=4Wxi4sVCeo0"))
     }
 
+    @Test fun picksSoundThatNeedsNoConversion() {
+        assertEquals("ba[ext=m4a]/ba/b", Ytdlp.audioFormatFor("m4a"))
+        assertEquals("ba/b", Ytdlp.audioFormatFor("mp3"))
+    }
+
     @Test fun cleansYoutubeTitles() {
         assertEquals("Adele" to "Hello", SongInfo.clean("AdeleVEVO", "Adele - Hello (Official Music Video)"))
         assertEquals("Adele" to "Hello", SongInfo.clean("Some Uploader", "Adele - Hello [Lyrics] | 4K"))

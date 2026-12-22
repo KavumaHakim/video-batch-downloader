@@ -65,6 +65,13 @@ object Ytdlp {
         return "bv*$cap$H264+ba[ext=m4a]/bv*$cap$H264+ba/b$cap$H264/bv*$cap+ba/b$cap/b"
     }
 
+    /** The yt-dlp -f value for a song: a stream already in the wanted codec needs no slow conversion. */
+    fun audioFormatFor(format: String): String = when (format) {
+        "m4a" -> "ba[ext=m4a]/ba/b"
+        "opus" -> "ba[acodec=opus]/ba/b"
+        else -> "ba/b"
+    }
+
     fun looksLikePlaylist(url: String) = PLAYLIST_HINTS.containsMatchIn(url)
 
     private val MIX = Regex("[?&]list=(RD(?:MM|AMVM)?([\\w-]{11}))(?=[&#]|$)")

@@ -60,7 +60,7 @@ object MediaSaver {
             ?: throw IOException("Android would not create ${file.name} in Downloads")
         try {
             val out = resolver.openOutputStream(uri) ?: throw IOException("Could not write ${file.name}")
-            out.use { sink -> file.inputStream().use { it.copyTo(sink) } }
+            out.use { sink -> file.inputStream().use { it.copyTo(sink, 1 shl 20) } }
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             resolver.update(uri, values, null, null)

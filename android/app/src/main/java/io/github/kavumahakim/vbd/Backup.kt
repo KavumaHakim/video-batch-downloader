@@ -27,18 +27,24 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 /**
  * A second, independent way to download from YouTube: NewPipeExtractor.
  *
- * yt-dlp handles hundreds of sites and is always tried first. When it fails
- * on a YouTube link (usually because YouTube changed something yt-dlp has
- * not caught up with yet) the job comes here. NewPipe is maintained
- * separately and breaks at different times, so one engine being down rarely
- * means both are.
+ * It goes first for YouTube links without subtitles: it runs inside the app,
+ * where yt-dlp has to start Python and spends many seconds before the first
+ * byte. yt-dlp takes over whenever this fails, and this gets another go when
+ * yt-dlp fails. The two are maintained separately and break at different
+ * times, so one engine being down rarely means both are.
  *
- * The backup is plain on purpose: the best H.264 video and AAC audio within
+ * It is plain on purpose: the best H.264 video and AAC audio within
  * the quality cap, joined by FFmpeg without re-encoding; or the best audio,
  * converted to the chosen format. Subtitles stay yt-dlp's.
  */
@@ -49,7 +55,9 @@ object Backup {
         "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be",
         "www.youtube-nocookie.com", "youtube-nocookie.com",
     )
-    private const val CHUNK = 4L * 1024 * 1024   // googlevideo throttles long un-ranged reads
+    private const val CHUNK = 2L * 1024 * 1024
+    private const val CONNECTIONS = 4
+    private const val COVER_LIMIT_S = 10L
     private const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 
     class Cancelled : Exception()
@@ -150,7 +158,8 @@ object Backup {
 
     /**
      * Download one video into [workDir]. Blocking. [progress] gets a fraction
-     * and a speed line; [isCancelled] is polled between chunks.
+     * and a speed line; [isCancelled] is polled between chunks. With [strict],
+     * it fails rather than settle for less than yt-dlp might find.
      */
     fun download(
         context: Context,
@@ -161,6 +170,7 @@ object Backup {
         onTitle: (title: String, thumbnail: String) -> Unit,
         progress: (fraction: Float, speed: String) -> Unit,
         isCancelled: () -> Boolean,
+        strict: Boolean = false,
     ): Result {
         init()
         val info = StreamInfo.getInfo(ServiceList.YouTube, resolve(url))
@@ -168,7 +178,7 @@ object Backup {
         if (alreadyHave(id)) return Result(null, id, skipped = true)
         onTitle(info.name, info.thumbnails.maxByOrNull { it.height }?.url.orEmpty())
         val name = safeName(info.name)
-        val meta = listOf("-metadata", "title=${info.name}", "-metadata", "artist=${info.uploaderName.orEmpty()}")
+        val meta = listOf("-metadata", "title=${info.name}", "-metadata", "artist=${info.uploaderName.orEmpty().removeSuffix(" - Topic")}")
         val audios = info.audioStreams.filter(::plainHttp)
 
         val meter = Meter(context, progress)
@@ -177,6 +187,11 @@ object Backup {
             val audio = bestAudio(audios, preferOpus = format == "opus")
                 ?: throw IOException("YouTube offered no audio stream.")
             meter.total = size(audio)
+            // Ogg (opus) and WAV have no cover the way FFmpeg writes one; the rest do.
+            // Looked up while the song downloads, so it costs no time of its own.
+            val coverFile = File(workDir, "$name.temp.cover.jpg")   // ".temp." is never saved as a result
+            val finding = if (settings.albumArt && format in setOf("mp3", "m4a", "flac"))
+                CompletableFuture.supplyAsync { runCatching { findCover(info, coverFile) }.getOrNull() } else null
             val part = File(workDir, "$name.backup-audio.${audio.format?.suffix ?: "m4a"}")
             fetch(audio.content, part, meter, isCancelled)
             val out = File(workDir, "$name.$format")
@@ -190,9 +205,7 @@ object Backup {
                 else -> listOf("-c:a", "pcm_s16le")
             }
             progress(1f, "")
-            // Ogg (opus) and WAV have no cover the way FFmpeg writes one; the rest do.
-            val cover = if (settings.albumArt && format in setOf("mp3", "m4a", "flac"))
-                runCatching { downloadCover(info, File(workDir, "$name.cover.jpg")) }.getOrNull() else null
+            val cover = finding?.let { runCatching { it.get(COVER_LIMIT_S, TimeUnit.SECONDS) }.getOrNull() }
             val plain = listOf("-i", part.path, "-vn") + codec + meta + out.path
             if (cover != null) {
                 val withArt = listOf("-i", part.path, "-i", cover.path, "-map", "0:a", "-map", "1:v") + codec +
@@ -202,11 +215,11 @@ object Backup {
                 try { Ffmpeg.run(context, withArt, isCancelled) }
                 catch (e: Cancelled) { throw e }
                 catch (e: IOException) { Ffmpeg.run(context, plain, isCancelled) }
-                cover.delete()
             } else {
                 Ffmpeg.run(context, plain, isCancelled)
             }
             part.delete()
+            coverFile.delete()
             return Result(out, id)
         }
 
@@ -215,6 +228,12 @@ object Backup {
         val out = File(workDir, "$name.mp4")
         val video = bestVideo(info.videoOnlyStreams.filter(::plainHttp), cap)
         val audio = bestAudio(audios.filter { it.format == MediaFormat.M4A }, preferOpus = false)
+        if (strict) {
+            val best = info.videoOnlyStreams.maxOfOrNull { it.height } ?: 0
+            // H.264 stops at 1080p on YouTube, so a taller stream in another codec is no loss.
+            if (video == null || audio == null || video.height < minOf(best, cap, 1080))
+                throw IOException("NewPipe did not find the best stream.")
+        }
         if (video == null || audio == null) {
             // Nothing to join: take the best single MP4 within the cap.
             val single = info.videoStreams.filter { plainHttp(it) && it.format == MediaFormat.MPEG_4 }
@@ -239,6 +258,15 @@ object Backup {
         videoPart.delete()
         audioPart.delete()
         return Result(out, id)
+    }
+
+    /** The song's real album cover, else the video's thumbnail. */
+    private fun findCover(info: StreamInfo, file: File): File? {
+        val real = runCatching {
+            SongInfo.cover(info.uploaderName.orEmpty().removeSuffix(" - Topic"), info.name, info.duration.toDouble())
+                ?.let { SongInfo.download(it, file) }
+        }.getOrNull()
+        return real ?: downloadCover(info, file)
     }
 
     /** The largest thumbnail, saved to [file]. */
@@ -306,7 +334,8 @@ object Backup {
         private var speed = ""
         private var lastReport = 0L
 
-        fun add(bytes: Int) {
+        /** Called from every connection's thread. */
+        @Synchronized fun add(bytes: Int) {
             done += bytes
             windowBytes += bytes
             val now = SystemClock.elapsedRealtime()
@@ -322,54 +351,76 @@ object Backup {
         }
     }
 
-    /** Fetch a googlevideo URL in ranged chunks, resuming a chunk that drops. */
+    /**
+     * Fetch a googlevideo URL in ranged chunks, [CONNECTIONS] at a time. The first chunk
+     * says how big the file is; a chunk that drops is resumed where it stopped.
+     */
     private fun fetch(url: String, out: File, meter: Meter, isCancelled: () -> Boolean) {
         val agent = userAgentFor(url)
         RandomAccessFile(out, "rw").use { file ->
             file.setLength(0)
-            var position = 0L
-            var length = -1L
-            var failures = 0
-            while (length < 0 || position < length) {
-                if (isCancelled()) throw Cancelled()
-                val end = if (length > 0) minOf(position + CHUNK, length) - 1 else position + CHUNK - 1
-                val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 20_000
-                    readTimeout = 30_000
-                    setRequestProperty("User-Agent", agent)
-                    setRequestProperty("Range", "bytes=$position-$end")
-                }
-                try {
-                    val code = connection.responseCode
-                    if (code == 416 && length < 0) break          // empty stream
-                    if (code !in 200..299) throw IOException("HTTP $code from YouTube's media server")
-                    if (length < 0) {
-                        length = connection.getHeaderField("Content-Range")?.substringAfter('/', "")?.toLongOrNull()
-                            ?: connection.contentLengthLong.takeIf { code == 200 && it > 0 } ?: -1L
-                        if (length < 0) throw IOException("YouTube's media server did not say how big the file is")
+            val length = fetchChunk(url, agent, file.channel, 0, CHUNK - 1, meter, isCancelled)
+            val next = AtomicLong(CHUNK)
+            val failure = AtomicReference<Exception>()
+            fun work() {
+                while (failure.get() == null) {
+                    val start = next.getAndAdd(CHUNK)
+                    if (start >= length) return
+                    try {
+                        fetchChunk(url, agent, file.channel, start, minOf(start + CHUNK, length) - 1, meter, isCancelled)
+                    } catch (e: Exception) {        // Cancelled too: it must not escape a helper thread
+                        failure.compareAndSet(null, e)
                     }
-                    if (code == 200 && position > 0) throw IOException("The media server ignored the range request")
-                    file.seek(position)
-                    connection.inputStream.use { input ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            if (isCancelled()) throw Cancelled()
-                            val n = input.read(buffer)
-                            if (n < 0) break
-                            file.write(buffer, 0, n)
-                            position += n
-                            meter.add(n)
-                        }
-                    }
-                    failures = 0
-                } catch (e: Cancelled) {
-                    throw e
-                } catch (e: IOException) {
-                    if (++failures > 3) throw e
-                    SystemClock.sleep(1000L * failures)
-                } finally {
-                    connection.disconnect()
                 }
+            }
+            val helpers = List(minOf(CONNECTIONS - 1L, (length - 1) / CHUNK - 1).toInt().coerceAtLeast(0)) { thread { work() } }
+            work()
+            // They share this file, so it may only close once they are done.
+            helpers.forEach { it.join() }
+            failure.get()?.let { throw it }
+        }
+    }
+
+    /** Fetches bytes [start]..[end] into place, and returns the whole file's length. */
+    private fun fetchChunk(
+        url: String, agent: String, out: FileChannel, start: Long, end: Long, meter: Meter, isCancelled: () -> Boolean,
+    ): Long {
+        var position = start
+        var length = -1L
+        var failures = 0
+        while (true) {
+            if (isCancelled()) throw Cancelled()
+            val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 20_000
+                readTimeout = 30_000
+                setRequestProperty("User-Agent", agent)
+                setRequestProperty("Range", "bytes=$position-$end")
+            }
+            try {
+                val code = connection.responseCode
+                if (code != 206) throw IOException("HTTP $code from YouTube's media server")
+                length = connection.getHeaderField("Content-Range")?.substringAfter('/', "")?.toLongOrNull()
+                    ?: throw IOException("YouTube's media server did not say how big the file is")
+                connection.inputStream.use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        if (isCancelled()) throw Cancelled()
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        val bytes = ByteBuffer.wrap(buffer, 0, n)
+                        while (bytes.hasRemaining()) position += out.write(bytes, position)
+                        meter.add(n)
+                    }
+                }
+                if (position > minOf(end, length - 1)) return length
+                throw IOException("The connection to YouTube's media server dropped")
+            } catch (e: Cancelled) {
+                throw e
+            } catch (e: IOException) {
+                if (++failures > 3) throw e
+                SystemClock.sleep(1000L * failures)
+            } finally {
+                connection.disconnect()
             }
         }
     }

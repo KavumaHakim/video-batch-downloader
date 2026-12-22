@@ -119,6 +119,7 @@ class DownloadJob:
     playlist_index: int = 0
     media_count: int = 0        # >1 for a post holding several photos or clips
     thumbnail: str = ""         # artwork URL, when the source offered one
+    all_clients: bool = False   # the quick YouTube lookup failed: let yt-dlp try them all
 
 
 # Codec -> container extension yt-dlp writes after FFmpegExtractAudio.
@@ -495,6 +496,10 @@ class DownloadManager:
                 return
             self._status(job, "Downloading")
             message = self._run_once(job, config)
+            if message and not job.all_clients and fallback.handles(job.url):
+                self.logger.info("Quick lookup failed for %s, trying the full one: %s", job.url, message)
+                job.all_clients = True
+                message = self._run_once(job, config)
             if message is None:
                 self._status(job, "Cancelled")
                 return
@@ -654,8 +659,17 @@ class DownloadManager:
                 # ydl.params is the very dict we passed in, so editing it here
                 # still reaches the download that follows.
                 self._narrow_subtitle_langs(ydl.params, item)
+            # What was just read is enough for a single video; reading its page again doubled the wait.
+            single = item if len(head) == 1 or not (info or {}).get("entries") else None
+
+            def fetch() -> None:
+                if single and single.get("formats"):
+                    ydl.process_ie_result(single, download=True)
+                else:
+                    ydl.download([job.url])
+
             try:
-                ydl.download([job.url])
+                fetch()
             except Exception as exc:
                 if (not ydl.params.get("external_downloader") or self.cancel_event.is_set()
                         or not ARIA2_TROUBLE.search(str(exc))):
@@ -664,7 +678,7 @@ class DownloadManager:
                 self.logger.warning("aria2 failed for %s, retrying without it: %s", job.url, clean_error(exc))
                 ydl.params.pop("external_downloader", None)
                 ydl.params["continuedl"] = False    # aria2's preallocated .part cannot be resumed
-                ydl.download([job.url])
+                fetch()
             if len(head) <= 1 and config.audio_only and item:
                 self._embed_cover(config, ydl, item, target_dir)
         return "completed"
@@ -815,14 +829,16 @@ class DownloadManager:
             # One link, one file. This also keeps the probe below from walking
             # a whole playlist just to find out how long it is.
             options["playlistend"] = 1
-        if config.request_pause > 0:
+        if fallback.handles(job.url) and not job.all_clients and not with_subtitles:
+            # One client lists the same formats as yt-dlp's whole set, in half the time.
+            # A yt-dlp that no longer knows it goes back to its own choice.
+            options["extractor_args"] = {"youtube": {"player_client": ["visionos"]}}
+        if config.request_pause > 0 and self._pending > 1:
             # Spacing the extraction requests is what keeps a long batch from
             # being throttled: each job asks for a search page, a watch page
             # and a player response, and it is the watch page coming back
             # incomplete that costs us playable media URLs.
             options["sleep_interval_requests"] = config.request_pause
-            options["sleep_interval"] = config.request_pause
-            options["max_sleep_interval"] = config.request_pause * 2
         # Point yt-dlp at whatever we resolved rather than letting it search PATH
         # on its own: an auto-downloaded FFmpeg lives beside the app, not on PATH.
         # The directory is passed so ffprobe is picked up alongside ffmpeg.
@@ -838,7 +854,9 @@ class DownloadManager:
 
         postprocessors: list[dict[str, Any]] = []
         if config.audio_only:
-            options["format"] = "ba/b"
+            # A stream already in the wanted codec needs no slow conversion.
+            options["format"] = {"m4a": "ba[ext=m4a]/ba/b", "opus": "ba[acodec=opus]/ba/b"}.get(
+                config.audio_format, "ba/b")
             extract: dict[str, Any] = {
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": config.audio_format,
