@@ -46,6 +46,11 @@ data class Settings(
     val tintedSurfaces: Boolean = false,
     /** How screens change: "slide", "fade" or "off". */
     val transitions: String = "slide",
+    /** The player's seek bar: its look, colour, movement and size (see ui/SeekBar.kt). */
+    val seekStyle: String = "wave",
+    val seekColor: String = "theme",
+    val seekMotion: String = "lively",
+    val seekSize: Float = 1f,
 ) {
     /** One line describing what Start download will produce, e.g. "MP4 · H.264 · 1080p". */
     val summary: String
@@ -100,6 +105,10 @@ object SettingsStore {
             tintedSurfaces = prefs.getBoolean("tintedSurfaces", d.tintedSurfaces),
             transitions = (prefs.getString("transitions", d.transitions) ?: d.transitions)
                 .takeIf { it in TRANSITIONS } ?: d.transitions,
+            seekStyle = prefs.getString("seekStyle", d.seekStyle) ?: d.seekStyle,
+            seekColor = prefs.getString("seekColor", d.seekColor) ?: d.seekColor,
+            seekMotion = prefs.getString("seekMotion", d.seekMotion) ?: d.seekMotion,
+            seekSize = prefs.getFloat("seekSize", d.seekSize).coerceIn(0.7f, 1.5f),
         )
     }
 
@@ -134,6 +143,10 @@ object SettingsStore {
             .putFloat("customSaturation", s.customSaturation)
             .putBoolean("tintedSurfaces", s.tintedSurfaces)
             .putString("transitions", s.transitions)
+            .putString("seekStyle", s.seekStyle)
+            .putString("seekColor", s.seekColor)
+            .putString("seekMotion", s.seekMotion)
+            .putFloat("seekSize", s.seekSize)
             .apply()
     }
 }

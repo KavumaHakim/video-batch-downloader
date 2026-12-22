@@ -3,7 +3,16 @@ package io.github.kavumahakim.vbd
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import android.content.Context
+import android.util.Log
+import android.widget.Toast
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
@@ -12,8 +21,30 @@ import java.io.IOException
 object Playlists {
     class Listing(val isPlaylist: Boolean, val title: String, val entries: List<JSONObject>, val root: JSONObject)
 
-    /** Blocking. [limit] caps how many videos are taken; 0 takes them all. */
+    /** A Mix never ends, so "all of it" means this many. */
+    private const val MIX_SIZE = 50
+    /** What YouTube calls the entries that can no longer be played. */
+    private val GONE = setOf("[Private video]", "[Deleted video]")
+
+    /**
+     * Blocking. [limit] caps how many videos are taken; 0 takes them all.
+     * yt-dlp reads the list; a YouTube one it cannot read goes to NewPipe.
+     */
     fun read(url: String, limit: Int): Listing {
+        val page = Ytdlp.playlistPage(url)
+        val cap = if (limit == 0 && Ytdlp.isMix(url)) MIX_SIZE else limit
+        val listing = try {
+            ytdlpRead(page, cap)
+        } catch (e: YoutubeDLException) {
+            if (!Backup.handlesPlaylist(page)) throw e
+            Log.w("Playlists", "yt-dlp could not read $page, trying NewPipe: ${e.message}")
+            // yt-dlp's reason is the clearer one when neither can read it.
+            runCatching { Backup.playlist(page, cap) }.getOrElse { throw e }
+        }
+        return Listing(listing.isPlaylist, listing.title, listing.entries.filter { it.str("title") !in GONE }, listing.root)
+    }
+
+    private fun ytdlpRead(url: String, limit: Int): Listing {
         val root = flatInfo(url, limit)
         val top = root.optJSONArray("entries")?.objects()
         if (root.str("_type") != "playlist" || top == null) return Listing(false, root.str("title"), emptyList(), root)
@@ -41,7 +72,8 @@ object Playlists {
         val request = YoutubeDLRequest(url).addOption("--flat-playlist").addOption("-J")
         if (limit > 0) request.addOption("--playlist-end", limit)
         val out = Engine.usingYtdlp { YoutubeDL.getInstance().execute(request) }.out
-        return JSONObject(out.trim().lines().last { it.startsWith("{") })
+        val json = out.lines().lastOrNull { it.startsWith("{") } ?: throw YoutubeDLException("yt-dlp could not read that link.")
+        return JSONObject(json)
     }
 }
 
@@ -104,7 +136,9 @@ object Tracks {
     }
 
     /** A Spotify or YouTube playlist link as (its name, its songs), for importing as a playlist. */
-    suspend fun importLink(link: String, settings: Settings): Pair<String, List<Song>> = withContext(Dispatchers.IO) {
+    suspend fun importLink(text: String): Pair<String, List<Song>> = withContext(Dispatchers.IO) {
+        // Share sheets often add words around the link.
+        val link = Ytdlp.extractLinks(text).firstOrNull() ?: throw IOException("That is not a link.")
         Engine.await()
         try {
             if (Spotify.looksLike(link)) {
@@ -127,4 +161,28 @@ object Tracks {
 
     fun fromSearch(results: List<SearchResult>): List<PlayItem> =
         results.map { PlayItem.stream(it.url, it.title, it.uploader, it.thumbnail) }
+}
+
+/** Brings a playlist in from a link. It outlives the screen it was started from, so leaving Library does not stop it. */
+object PlaylistImport {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val _busy = MutableStateFlow(false)
+    val busy: StateFlow<Boolean> = _busy.asStateFlow()
+
+    fun start(context: Context, link: String) {
+        if (_busy.value) return
+        _busy.value = true
+        val app = context.applicationContext
+        scope.launch {
+            val message = try {
+                val (name, songs) = Tracks.importLink(link)
+                if (songs.isEmpty()) "That playlist has no songs that can be played."
+                else "Imported ${songs.size} songs into ${MusicStore.createPlaylist(name, songs).name}"
+            } catch (e: Exception) {
+                "Couldn't import: ${e.message}"
+            }
+            _busy.value = false
+            Toast.makeText(app, message, Toast.LENGTH_LONG).show()
+        }
+    }
 }

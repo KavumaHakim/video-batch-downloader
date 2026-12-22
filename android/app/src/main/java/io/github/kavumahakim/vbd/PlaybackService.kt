@@ -228,9 +228,6 @@ class PlaybackService : MediaSessionService() {
                 saveQueue(player)
                 autoplay(player)
                 upgradeCover(player)
-                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO,
-                        !SettingsStore.current.streamVideo && mediaItem?.toSong() != null).build()
             }
             override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
                 prefetchAhead(player)
@@ -241,6 +238,7 @@ class PlaybackService : MediaSessionService() {
             }
             override fun onPlayerError(error: PlaybackException) = recover(player, error)
         })
+        showPicture(player, SettingsStore.current.streamVideo)
         Streams.onResolved = { page, r -> main.post { fillIn(player, page, r) } }
 
         val openPlayer = PendingIntent.getActivity(
@@ -363,6 +361,7 @@ class PlaybackService : MediaSessionService() {
         // The picture may be what failed: try the song again with sound only before skipping it.
         if (SettingsStore.current.streamVideo && Backup.handles(page) && soundOnly.add(page)) {
             Log.w("PlaybackService", "Playing $page as sound only after: ${error.errorCodeName}")
+            Toast.makeText(this, "The video would not load, so this is playing as audio", Toast.LENGTH_SHORT).show()
             val items = (0 until player.mediaItemCount).map(player::getMediaItemAt)
             player.setMediaItems(items, player.currentMediaItemIndex, player.currentPosition)
             player.prepare()
@@ -424,21 +423,20 @@ class PlaybackService : MediaSessionService() {
         if (player == null || !player.playWhenReady || player.mediaItemCount == 0) stopSelf()
     }
 
+    /** Audio mode drops the picture's track, which also stops its download. */
+    private fun showPicture(player: ExoPlayer, on: Boolean) {
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, !on).build()
+    }
+
     /**
-     * Video on or off from the player. Off drops the picture's track, which also stops
-     * its download; on rebuilds the queue, as songs queued while it was off have none.
+     * Audio or Video chosen in the player; it holds for every song and file until changed.
+     * Video rebuilds a streamed queue, as songs queued in Audio have no picture to turn on.
      */
     private fun switchVideo(player: ExoPlayer, on: Boolean) {
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false).build()
-        if (!on) {
-            // Downloaded videos keep their picture: only a streamed one loses it.
-            if (player.currentMediaItem?.toSong() != null) {
-                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
-            }
-            return
-        }
+        showPicture(player, on)
+        if (!on) return
+        soundOnly.clear()   // asking for the picture again is worth another try
         if (player.mediaItemCount == 0 || player.currentMediaItem?.toSong() == null) return
         val items = (0 until player.mediaItemCount).map(player::getMediaItemAt)
         player.setMediaItems(items, player.currentMediaItemIndex, player.currentPosition)

@@ -67,6 +67,17 @@ object Ytdlp {
 
     fun looksLikePlaylist(url: String) = PLAYLIST_HINTS.containsMatchIn(url)
 
+    private val MIX = Regex("[?&]list=(RD(?:MM|AMVM)?([\\w-]{11}))(?=[&#]|$)")
+
+    /** True for a YouTube Mix: an endless list made up for one video. */
+    fun isMix(url: String) = "youtu" in url && MIX.containsMatchIn(url)
+
+    /** YouTube refuses to show a Mix as a playlist page; it opens beside the video it was made for. */
+    fun playlistPage(url: String): String {
+        val (list, video) = MIX.find(url)?.takeIf { isMix(url) }?.destructured ?: return url
+        return "https://www.youtube.com/watch?v=$video&list=$list"
+    }
+
     /** Every http(s) link in pasted or shared text, in order, without duplicates. */
     fun extractLinks(text: String): List<String> =
         LINK.findAll(text).map { it.value.trimEnd('.', ',', ')', ']', ';', '!') }.distinct().toList()

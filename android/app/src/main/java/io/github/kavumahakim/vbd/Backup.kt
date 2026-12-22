@@ -11,6 +11,7 @@ import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.localization.Localization
+import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
@@ -20,6 +21,7 @@ import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.VideoStream
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -118,6 +120,32 @@ object Backup {
         val handler = ServiceList.YouTube.searchQHFactory
             .fromQuery(query, listOf(YoutubeSearchQueryHandlerFactory.VIDEOS), "")
         return SearchInfo.getInfo(ServiceList.YouTube, handler).relatedItems.filterIsInstance<StreamInfoItem>()
+    }
+
+    /** True for a YouTube link that names a playlist. */
+    fun handlesPlaylist(url: String): Boolean {
+        val parsed = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
+        return parsed.host?.lowercase() in HOSTS && Regex("(^|&)list=[\\w-]+").containsMatchIn(parsed.rawQuery.orEmpty())
+    }
+
+    /** What a YouTube playlist holds, as yt-dlp would list it. [limit] 0 takes it all. Blocking. */
+    fun playlist(url: String, limit: Int): Playlists.Listing {
+        init()
+        val info = PlaylistInfo.getInfo(ServiceList.YouTube, url)
+        val items = info.relatedItems.toMutableList()
+        var next = info.nextPage
+        while (next != null && (limit == 0 || items.size < limit)) {
+            val more = PlaylistInfo.getMoreItems(ServiceList.YouTube, url, next)
+            if (more.items.isEmpty()) break
+            items += more.items
+            next = more.nextPage
+        }
+        val entries = (if (limit > 0) items.take(limit) else items).map {
+            JSONObject().put("url", it.url).put("title", it.name).put("channel", it.uploaderName.orEmpty())
+                .put("thumbnail", it.thumbnails.maxByOrNull { t -> t.height }?.url.orEmpty())
+                .put("duration", if (it.duration > 0) it.duration else JSONObject.NULL)
+        }
+        return Playlists.Listing(true, info.name, entries, JSONObject())
     }
 
     /**

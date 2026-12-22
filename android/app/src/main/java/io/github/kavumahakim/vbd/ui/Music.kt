@@ -197,16 +197,19 @@ private fun PlaylistPickRow(name: String, count: Int, icon: androidx.compose.ui.
     )
 }
 
-/** A small dialog asking for a name, for new and renamed playlists. */
+/** A small dialog asking for one line of text: a playlist's name, or a link ([maxLength] fits a name). */
 @Composable
-fun NameDialog(title: String, initial: String, confirm: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
+fun NameDialog(
+    title: String, initial: String, confirm: String, onDismiss: () -> Unit,
+    placeholder: String = "Name", maxLength: Int = 80, onConfirm: (String) -> Unit,
+) {
     var name by remember { mutableStateOf(initial) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            OutlinedTextField(value = name, onValueChange = { name = it.take(80) }, singleLine = true,
-                placeholder = { Text("Name") }, shape = RoundedCornerShape(16.dp))
+            OutlinedTextField(value = name, onValueChange = { name = it.take(maxLength) }, singleLine = true,
+                placeholder = { Text(placeholder) }, shape = RoundedCornerShape(16.dp))
         },
         confirmButton = { TextButton(onClick = { onConfirm(name) }, enabled = name.isNotBlank()) { Text(confirm) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },

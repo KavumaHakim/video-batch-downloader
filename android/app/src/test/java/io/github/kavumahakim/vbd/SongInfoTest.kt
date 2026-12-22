@@ -4,6 +4,17 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class SongInfoTest {
+    @Test fun opensPlaylistLinks() {
+        val mix = "https://www.youtube.com/watch?v=4Wxi4sVCeo0&list=RD4Wxi4sVCeo0"
+        assertEquals(mix, Ytdlp.playlistPage("https://www.youtube.com/playlist?list=RD4Wxi4sVCeo0"))
+        assertEquals("https://www.youtube.com/watch?v=4Wxi4sVCeo0&list=RDAMVM4Wxi4sVCeo0",
+            Ytdlp.playlistPage("https://music.youtube.com/watch?v=4Wxi4sVCeo0&list=RDAMVM4Wxi4sVCeo0&si=x"))
+        val plain = "https://www.youtube.com/watch?v=4Wxi4sVCeo0&list=PLXdaORVZTx4ArBejoUyAYdtMy5VtDf5C9"
+        assertEquals(plain, Ytdlp.playlistPage(plain))
+        assertEquals(true, Backup.handlesPlaylist(plain))
+        assertEquals(false, Backup.handlesPlaylist("https://www.youtube.com/watch?v=4Wxi4sVCeo0"))
+    }
+
     @Test fun cleansYoutubeTitles() {
         assertEquals("Adele" to "Hello", SongInfo.clean("AdeleVEVO", "Adele - Hello (Official Music Video)"))
         assertEquals("Adele" to "Hello", SongInfo.clean("Some Uploader", "Adele - Hello [Lyrics] | 4K"))
@@ -18,13 +29,22 @@ class SongInfoTest {
         assertEquals(listOf(1500L to "first", 5250L to "", 10_000L to "chorus", 60_000L to "chorus"), lines)
     }
 
-    @Test fun stampsLines() {
+    private fun line(time: Long?, words: String) = LyricLine(time, words)
+
+    @Test fun editsLinesWithoutLosingTimes() {
         assertEquals("[01:02.50]", SongInfo.lrcStamp(62_500))
         assertEquals("[00:59.99]", SongInfo.lrcStamp(59_999))
-        assertEquals("[00:01.00] one\n[00:09.00] two\nthree" to 15,
-            SongInfo.stampLine("one\n[00:09.00] two\nthree", 0, 1000))
-        assertEquals("[00:01.00] one\n[00:04.20] two" to 29,
-            SongInfo.stampLine("[00:01.00] one\n[00:09.00] two", 16, 4200))
-        assertEquals(6, SongInfo.nextWords("one\n\n\ntwo", 4))
+        val old = listOf(line(1000, "one"), line(2000, "two"), line(3000, "three"))
+        assertEquals(old, SongInfo.toLines("[ar:X]\n" + SongInfo.toLrc(old)))
+        assertEquals(listOf(line(null, "[Chorus]"), line(null, ""), line(null, "la")), SongInfo.toLines("[Chorus]\n\nla"))
+        // Correcting, adding and removing a line leave the other lines' times alone.
+        assertEquals(listOf(line(1000, "one"), line(2000, "too"), line(3000, "three")), SongInfo.retime(old, "one\ntoo\nthree"))
+        assertEquals(listOf(line(1000, "one"), line(null, "new"), line(2000, "two"), line(3000, "three")),
+            SongInfo.retime(old, "one\nnew\ntwo\nthree"))
+        assertEquals(listOf(line(1000, "one"), line(3000, "three")), SongInfo.retime(old, "one\nthree"))
+        assertEquals(listOf(line(5000, "pasted")), SongInfo.retime(old, "[00:05.00] pasted"))
+        assertEquals(2, SongInfo.nextWords(listOf(line(null, "a"), line(null, ""), line(null, "b")), 1))
+        assertEquals(false, SongInfo.allTimed(listOf(line(1, "a"), line(null, ""), line(null, "b"))))
+        assertEquals(true, SongInfo.allTimed(listOf(line(1, "a"), line(null, ""))))
     }
 }

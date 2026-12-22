@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.LinearScale
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.FilledTonalButton
@@ -72,6 +73,7 @@ import io.github.kavumahakim.vbd.BuildConfig
 import io.github.kavumahakim.vbd.Downloads
 import io.github.kavumahakim.vbd.Engine
 import io.github.kavumahakim.vbd.MediaSaver
+import io.github.kavumahakim.vbd.PlayerConnection
 import io.github.kavumahakim.vbd.Settings
 import io.github.kavumahakim.vbd.SettingsStore
 import io.github.kavumahakim.vbd.Ytdlp
@@ -128,6 +130,13 @@ fun SettingsScreen(snackbar: SnackbarHostState, onBack: () -> Unit, modifier: Mo
                     value = s.transitions,
                     onChange = { t -> set { it.copy(transitions = t) } },
                 )
+            }
+
+            SettingsGroup("Player") {
+                SettingRow(Icons.Rounded.LinearScale, "Seek bar", "Also in the player's ⋮ menu")
+                val playing by PlayerConnection.controller.collectAsState()
+                SeekBarPicker(playing?.currentMediaItem?.mediaMetadata?.artworkUri?.toString().orEmpty(),
+                    Modifier.padding(bottom = 12.dp))
             }
 
             SettingsGroup("Video") {

@@ -49,6 +49,10 @@ way as on the desktop app.
   song in the player, its notification or any ⋮ menu to add it to Liked
   songs. **Library → Playlists** lets you make playlists, rename them, move
   songs up or down, and import a Spotify or YouTube playlist from its link.
+- In the player, swipe the cover to turn to the lyrics and back. **Audio / Video** at the
+  top swaps the cover for the video; the choice stays until you change it.
+- Pick the seek bar's look (Line, Wave, Bars, Beads, Liquid or Comet), colour, motion and size
+  in Settings or the player's ⋮ menu.
   **Start radio** on any song queues songs like it, and **Autoplay** keeps the
   music going when the queue runs out. Search on **YouTube Music** finds songs
   with their artist, length and cover. The queue comes back, paused, the next

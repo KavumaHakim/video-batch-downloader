@@ -79,7 +79,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import io.github.kavumahakim.vbd.MusicStore
 import io.github.kavumahakim.vbd.SettingsStore
 import io.github.kavumahakim.vbd.Song
-import io.github.kavumahakim.vbd.Tracks
+import io.github.kavumahakim.vbd.PlaylistImport
 import io.github.kavumahakim.vbd.Downloads
 import io.github.kavumahakim.vbd.JobStatus
 import io.github.kavumahakim.vbd.Library
@@ -170,7 +170,7 @@ fun LibraryScreen(
                 }
             }
             if (section == 0) {
-                PlaylistsSection(snackbar, onOpenPlaylist)
+                PlaylistsSection(onOpenPlaylist)
                 return@Column
             }
             LazyRow(
@@ -327,16 +327,13 @@ private fun share(context: Context, item: LibraryItem) {
 }
 
 @Composable
-private fun PlaylistsSection(snackbar: SnackbarHostState, onOpenPlaylist: (String) -> Unit) {
-    val scope = rememberCoroutineScope()
+private fun PlaylistsSection(onOpenPlaylist: (String) -> Unit) {
+    val context = LocalContext.current
     val liked by MusicStore.liked.collectAsState()
     val playlists by MusicStore.playlists.collectAsState()
     var naming by remember { mutableStateOf(false) }
     var importing by remember { mutableStateOf(false) }
-    var importBusy by remember { mutableStateOf(false) }
-    fun say(text: String) {
-        scope.launch { snackbar.currentSnackbarData?.dismiss(); snackbar.showSnackbar(text) }
-    }
+    val importBusy by PlaylistImport.busy.collectAsState()
     LazyColumn(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -373,23 +370,10 @@ private fun PlaylistsSection(snackbar: SnackbarHostState, onOpenPlaylist: (Strin
         }
     }
     if (importing) {
-        NameDialog("Spotify or YouTube playlist link", "", "Import", onDismiss = { importing = false }) { link ->
+        NameDialog("Spotify or YouTube playlist link", "", "Import", onDismiss = { importing = false },
+            placeholder = "https://…", maxLength = 2000) { link ->
             importing = false
-            importBusy = true
-            scope.launch {
-                try {
-                    val (name, songs) = Tracks.importLink(link.trim(), SettingsStore.current)
-                    if (songs.isEmpty()) say("That playlist is empty.")
-                    else {
-                        val p = MusicStore.createPlaylist(name, songs)
-                        say("Imported ${songs.size} songs into ${p.name}")
-                    }
-                } catch (e: Exception) {
-                    say("Couldn't import: ${e.message}")
-                } finally {
-                    importBusy = false
-                }
-            }
+            PlaylistImport.start(context, link)
         }
     }
 }
