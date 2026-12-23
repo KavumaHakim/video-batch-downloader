@@ -48,6 +48,7 @@ from follows import FollowingPage
 from guide import GuidePage
 from media_files import PlayItem, file_title, is_playable
 from search import MAX_RESULTS, SEARCH_SITES, SearchResult, format_duration, format_views, search_videos
+from tv import TvPage
 from version import APP_VERSION
 from spotify import DEFAULT_MATCH_SOURCE, MATCH_SOURCES, MAX_LISTED, SpotifyError, looks_like_spotify, spotify_tracks
 
@@ -362,7 +363,7 @@ def setup_logger() -> logging.Logger:
 # bad settings.json can never stop the window opening.
 _SETTING_TYPES: dict[str, str] = {
     **dict.fromkeys(("output_folder", "quality", "video_codec", "format", "audio_quality", "subtitles",
-                     "subtitle_langs", "mode", "spotify_source", "ffmpeg_path", "player_equalizer"), "str"),
+                     "subtitle_langs", "mode", "spotify_source", "ffmpeg_path", "player_equalizer", "tv_list"), "str"),
     **dict.fromkeys(("workers", "playlist_limit", "rate_limit_retries", "search_limit",
                      "player_volume"), "int"),
     **dict.fromkeys(("skip_existing", "playlists", "playlist_folders", "spotify", "incognito",
@@ -1165,6 +1166,9 @@ class MainWindow(QMainWindow):
         self.following.play_requested.connect(
             lambda uploads: self.play([self._stream_item(u.url, u.title, u.thumbnail) for u in uploads]))
         self.tabs.addTab(self.following, "Following")
+        self.tv = TvPage(self.logger, self.settings.get("tv_list", ""))
+        self.tv.play_requested.connect(lambda channel: self.play([channel]))
+        self.tabs.addTab(self.tv, "TV")
         guide = GuidePage()
         guide.open_requested.connect(self._open_place)
         self.tabs.addTab(guide, "Guide")
@@ -3344,6 +3348,7 @@ class MainWindow(QMainWindow):
             "search_limit": self.search_limit.value(),
             "player_volume": self._player_volume,
             "player_equalizer": self._player_equalizer,
+            "tv_list": self.tv.path,
             "auto_update_ytdlp": self.ytdlp_auto_check.isChecked(),
             "check_app_updates": self.app_update_check.isChecked(),
             "last_app_update_check": self.settings.get("last_app_update_check", 0),

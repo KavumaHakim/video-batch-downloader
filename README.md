@@ -164,6 +164,17 @@ card.
 A link that cannot be opened as a playlist — a YouTube mix, a private list —
 quietly falls back to downloading the single video it points at.
 
+### Live TV
+
+**TV** has free live channels from around the world. Browse them by country,
+category or language, type to search, and double-click one to watch it.
+
+The lists come from [iptv-org](https://github.com/iptv-org/iptv) and
+[Free-TV](https://github.com/Free-TV/IPTV). The app does not run the channels:
+each one plays straight from its own sender, so some are off the air at times,
+or closed to some countries. Channels that only answer a certain browser are
+left out, as the player can't pass for one.
+
 ### Following channels and artists
 
 **Following** looks for new uploads from the YouTube channels, artists and

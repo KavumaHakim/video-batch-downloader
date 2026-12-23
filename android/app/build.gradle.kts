@@ -70,6 +70,9 @@ android {
         buildConfig = true
     }
 
+    // The names of the TV lists, shared with the desktop app.
+    sourceSets["main"].assets.srcDir("../../assets/tv")
+
     // youtubedl-android runs Python and FFmpeg as real executables, which only
     // works when Android unpacks the native libraries onto disk.
     packaging {
@@ -112,6 +115,7 @@ dependencies {
 
     val media3 = "1.11.1"
     implementation("androidx.media3:media3-exoplayer:$media3")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3")     // live TV
     implementation("androidx.media3:media3-session:$media3")
     implementation("androidx.media3:media3-ui:$media3")
 }

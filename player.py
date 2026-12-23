@@ -72,6 +72,9 @@ KARAOKE_MAX_VOICE = 50      # percent of the singer the slider can keep
 VIDEO_ID = re.compile(r"(?:[?&]v=|youtu\.be/|/shorts/)([\w-]{11})")
 
 
+OFF_AIR = "This channel is off the air, or can't be watched from your country."
+
+
 def video_id(url: str) -> str:
     """The YouTube video ID in a link, or "" when it has none."""
     found = VIDEO_ID.search(url or "")
@@ -1110,7 +1113,7 @@ class PlayerWindow(QWidget):
                 menu.addAction("Open the source page", lambda: QDesktopServices.openUrl(QUrl(item.page_url)))
             if item is not None and video_id(item.webpage or item.page_url):
                 menu.addAction("Start radio from this", lambda: self.start_radio(item))
-            if item is not None and item.is_stream:
+            if item is not None and item.is_stream and not item.live:
                 menu.addAction("Download", lambda: self._download_item(item))
             menu.addAction("Remove from the queue", self._remove_selected)
             menu.addSeparator()
@@ -1145,6 +1148,7 @@ class PlayerWindow(QWidget):
         self.art.glyph = self._glyph("music" if item.is_audio else "video")
         self.art.show_item(item.title, self._describe(item), self._thumb_for(item))
         self.art.set_message("")
+        self._duration_changed(0)       # until it is known; a live channel has none
         self._show_conversion_state(item)
         self._choose_stage()
         self._update_controls()
@@ -1159,6 +1163,9 @@ class PlayerWindow(QWidget):
                 return
             self._load(QUrl.fromLocalFile(item.path))
             self._fetch_lyrics(item)
+        elif item.live:
+            self.art.set_message("Connecting to the channel…")
+            self._load(QUrl(item.page_url))
         elif item.resolved:
             self._fetch_cover(item)     # not looked up yet when the link was fetched ahead for karaoke
             self._fetch_lyrics(item)
@@ -1230,7 +1237,8 @@ class PlayerWindow(QWidget):
 
     def _skip_broken(self) -> None:
         """On to the next item. After a few failures in a row the fault is not the items': stop there."""
-        if (self.current is None or self.current.codec      # its picture can still be converted
+        if (self.current is None or self.current.live       # the next channel or song was not asked for
+                or self.current.codec                       # its picture can still be converted
                 or self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState):
             return
         self._failed_in_a_row += 1
@@ -1269,7 +1277,7 @@ class PlayerWindow(QWidget):
         if self.current is None and self.items:
             self.play_index(0)
             return
-        if self.player.source().isEmpty():
+        if self.player.source().isEmpty() or (self.current.live and self.art.message_is_error):
             if self.current is not None:
                 self.play_index(self.items.index(self.current) if self.current in self.items else 0)
             return
@@ -1406,6 +1414,8 @@ class PlayerWindow(QWidget):
 
     # ---------------------------------------------------------- feedback
     def _status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        if status == QMediaPlayer.MediaStatus.LoadedMedia and self.current is not None and self.current.live:
+            self._pick_quality()
         if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
             self._choose_stage()        # whether there is a picture is only certain now
             self._maybe_start()
@@ -1422,9 +1432,18 @@ class PlayerWindow(QWidget):
         elif status == QMediaPlayer.MediaStatus.EndOfMedia:
             self._finished()
         elif status == QMediaPlayer.MediaStatus.InvalidMedia:
-            self.art.set_message("This file can't be played.", error=True)
+            self.art.set_message(OFF_AIR if self.current is not None and self.current.live
+                                 else "This file can't be played.", error=True)
             self.stack.setCurrentWidget(self.art)
         self._update_controls()
+
+    def _pick_quality(self) -> None:
+        """Show a channel in its best quality up to 1080p: Qt takes the first one listed, often the smallest."""
+        sizes = [track.value(QMediaMetaData.Key.Resolution) for track in self.player.videoTracks()]
+        heights = [size.height() if size else 0 for size in sizes]
+        best = max((i for i, height in enumerate(heights) if height <= 1080), key=heights.__getitem__, default=-1)
+        if best >= 0 and heights[best] > 0:
+            self.player.setActiveVideoTrack(best)
 
     # ------------------------------------------------- undecodable video
     def _probe(self, item: PlayItem) -> None:
@@ -1534,6 +1553,9 @@ class PlayerWindow(QWidget):
         self._sync_timer.stop()
         if self._companion_active:
             self.companion.pause()
+        if self.current is not None and self.current.live:
+            self._error(QMediaPlayer.Error.NoError, "the channel stopped sending")
+            return
         if self._sleep_after_song:
             self.set_sleep()
             return
@@ -1552,7 +1574,8 @@ class PlayerWindow(QWidget):
         self.logger.warning("Player error on %s: %s", item.path or item.page_url if item else "?", message)
         if item is not None and item.is_stream:
             item.forget_stream()        # an expired link is the usual cause; fetch afresh next time
-        self.art.set_message(f"Playback failed: {message}" if message else "Playback failed.", error=True)
+        self.art.set_message(OFF_AIR if item is not None and item.live
+                             else f"Playback failed: {message}" if message else "Playback failed.", error=True)
         self.stack.setCurrentWidget(self.art)
         self._update_controls()
         self._skip_timer.start()
@@ -1584,7 +1607,7 @@ class PlayerWindow(QWidget):
 
     def _duration_changed(self, duration: int) -> None:
         self.seek.setRange(0, max(0, duration))
-        self.length_label.setText(format_clock(duration))
+        self.length_label.setText("Live" if self.current is not None and self.current.live else format_clock(duration))
         if duration > 0 and not self._karaoke_playing:
             self._make_karaoke()        # waits for the length of a stream that didn't give one
 
@@ -1632,9 +1655,10 @@ class PlayerWindow(QWidget):
             return
         want = self._karaoke_want(item)
         length = self.player.duration() or item.duration * 1000
-        if self._unchanged(want) or length > LONGEST_MS:
+        if self._unchanged(want) or item.live or length > LONGEST_MS:
             self._stop_karaoke_maker()
-            self._karaoke_note("This is too long to change the sound of" if not self._unchanged(want)
+            self._karaoke_note(("Live TV plays with its own sound" if item.live else
+                                "This is too long to change the sound of") if not self._unchanged(want)
                                else self._no_karaoke.get(item.key, "") if self.karaoke_btn.isChecked() else "")
             if self._karaoke_playing:
                 self._swap_sound(item.audio_url, karaoke=False)
@@ -1686,7 +1710,7 @@ class PlayerWindow(QWidget):
         item = self.items[index] if index >= 0 else None
         if item is None or item is self.current or self._karaoke_want(item) in self._karaoke_ready or self._converting(item):
             return
-        if self._unchanged(self._karaoke_want(item)) or item.duration * 1000 > LONGEST_MS:
+        if self._unchanged(self._karaoke_want(item)) or item.live or item.duration * 1000 > LONGEST_MS:
             return
         if item.is_stream and item.resolved and not item.duration:
             return                      # its length is only known once it plays
@@ -1906,7 +1930,7 @@ class PlayerWindow(QWidget):
         self.next_btn.setEnabled(0 <= index and (self._neighbour(1) >= 0 or self._can_autoplay()))
         self.back_btn.setEnabled(index >= 0)
         self.fwd_btn.setEnabled(index >= 0)
-        streaming = self.current is not None and self.current.is_stream
+        streaming = self.current is not None and self.current.is_stream and not self.current.live
         self.download_btn.setVisible(streaming)
         self.seek.setEnabled(self.player.isSeekable())
         if self.isFullScreen() and not playing:
@@ -1997,7 +2021,7 @@ class PlayerWindow(QWidget):
 
     def _can_autoplay(self) -> bool:
         item = self.current
-        return bool(self.autoplay and item is not None and item.is_stream
+        return bool(self.autoplay and item is not None and item.is_stream and not item.live
                     and video_id(item.webpage or item.page_url))
 
     def _autoplay_radio(self, play_next: bool) -> None:

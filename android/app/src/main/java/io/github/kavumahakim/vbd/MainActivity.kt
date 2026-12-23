@@ -71,6 +71,7 @@ import io.github.kavumahakim.vbd.ui.MiniPlayer
 import io.github.kavumahakim.vbd.ui.PlayerScreen
 import io.github.kavumahakim.vbd.ui.SearchScreen
 import io.github.kavumahakim.vbd.ui.SettingsScreen
+import io.github.kavumahakim.vbd.ui.TvScreen
 import io.github.kavumahakim.vbd.ui.UpdateDialog
 import io.github.kavumahakim.vbd.ui.VbdTheme
 import io.github.kavumahakim.vbd.ui.WelcomeDialog
@@ -165,10 +166,11 @@ private fun AnimatedContentTransitionScope<Screen>.screenTransition(style: Strin
         .apply { targetContentZIndex = if (forward) 1f else 0f }
 }
 
-/** A page shown over a tab: Settings, the guides, what is followed, or one playlist. */
+/** A page shown over a tab: Settings, the guides, what is followed, live TV, or one playlist. */
 private const val PAGE_SETTINGS = "settings"
 private const val PAGE_GUIDE = "guide"
 private const val PAGE_FOLLOWING = "following"
+private const val PAGE_TV = "tv"
 private const val PAGE_PLAYLIST = "playlist:"
 
 @Composable
@@ -193,7 +195,7 @@ private fun AppRoot(
         }
     }
     // Back closes a page first, then goes to Home, and only leaves the app from there.
-    BackHandler(enabled = (page == PAGE_SETTINGS || page == PAGE_FOLLOWING) && !playerOpen) { page = null }
+    BackHandler(enabled = (page == PAGE_SETTINGS || page == PAGE_FOLLOWING || page == PAGE_TV) && !playerOpen) { page = null }
     BackHandler(enabled = page == PAGE_GUIDE && !playerOpen) { page = guideFrom }
     BackHandler(enabled = page == null && tab != Tab.Home.ordinal && !playerOpen) { tab = Tab.Home.ordinal }
     LaunchedEffect(Unit) {
@@ -258,6 +260,7 @@ private fun AppRoot(
                         }
                     }, modifier = modifier)
                     current == PAGE_FOLLOWING -> FollowingScreen(snackbar, onBack = { page = null }, modifier = modifier)
+                    current == PAGE_TV -> TvScreen(snackbar, onBack = { page = null }, onPlaying = openPlayerNow, modifier = modifier)
                     current != null && current.startsWith(PAGE_PLAYLIST) ->
                         PlaylistScreen(current.removePrefix(PAGE_PLAYLIST), snackbar, onBack = { page = null }, modifier = modifier)
                     else -> when (Tab.entries[screen.tab]) {
@@ -269,6 +272,7 @@ private fun AppRoot(
                             onOpenDownloads = { tab = Tab.Downloads.ordinal },
                             onOpenPlaylist = openPlaylist,
                             onOpenFollowing = { page = PAGE_FOLLOWING },
+                            onOpenTv = { page = PAGE_TV },
                             onPlaying = openPlayerNow,
                             modifier = modifier,
                         )

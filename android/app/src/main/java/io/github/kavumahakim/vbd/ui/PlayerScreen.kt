@@ -177,6 +177,7 @@ import io.github.kavumahakim.vbd.SleepTimer
 import io.github.kavumahakim.vbd.SongInfo
 import io.github.kavumahakim.vbd.Streams
 import io.github.kavumahakim.vbd.Tracks
+import io.github.kavumahakim.vbd.Tv
 import io.github.kavumahakim.vbd.Ytdlp
 import io.github.kavumahakim.vbd.toMediaItem
 import io.github.kavumahakim.vbd.toSong
@@ -218,6 +219,7 @@ data class PlayerUi(
     val error: String = "",
 ) {
     val streaming: Boolean get() = pageUrl.isNotEmpty()
+    val live: Boolean get() = mime == Tv.MIME
     val fraction: Float get() = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
 
     companion object {
@@ -255,7 +257,8 @@ data class PlayerUi(
                 pageUrl = page,
                 error = p.playerError?.let { e ->
                     val reasons = generateSequence(e as Throwable) { it.cause }.mapNotNull { it.message }.toList()
-                    if (reasons.any(Ytdlp.TURNED_AWAY::containsMatchIn)) "YouTube is refusing this internet connection for now. " +
+                    if (mime == Tv.MIME) "This channel is off the air, or can't be watched from your country."
+                    else if (reasons.any(Ytdlp.TURNED_AWAY::containsMatchIn)) "YouTube is refusing this internet connection for now. " +
                         "Wait a while, or see if it works on another connection. Downloaded songs still play."
                     else reasons.lastOrNull() ?: e.errorCodeName
                 }.orEmpty(),
@@ -530,7 +533,7 @@ private fun VideoPane(player: Player, ui: PlayerUi, onFullscreen: () -> Unit) {
         // A TextureView, as a SurfaceView neither clips to the corners nor moves smoothly with the swipe.
         AndroidView(
             factory = { TextureView(it) },
-            update = { player.setVideoTextureView(it) },
+            update = { player.setVideoTextureView(it); it.keepScreenOn = ui.video && ui.playing },
             onRelease = { player.clearVideoTextureView(it) },
             modifier = Modifier.aspectRatio(ui.aspect),
         )
@@ -674,7 +677,7 @@ internal fun LyricsView(
 
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
-private fun VideoSurface(player: Player, modifier: Modifier = Modifier) {
+private fun VideoSurface(player: Player, playing: Boolean, modifier: Modifier = Modifier) {
     AndroidView(
         factory = { ctx ->
             PlayerView(ctx).apply {
@@ -684,7 +687,7 @@ private fun VideoSurface(player: Player, modifier: Modifier = Modifier) {
                 layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             }
         },
-        update = { it.player = player },
+        update = { it.player = player; it.keepScreenOn = playing },
         onRelease = { it.player = null },
         modifier = modifier,
     )
@@ -1030,7 +1033,7 @@ private fun FullscreenVideo(player: Player, ui: PlayerUi, onExit: () -> Unit) {
         Modifier.fillMaxSize().background(Color.Black)
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { controls = !controls },
     ) {
-        VideoSurface(player, Modifier.fillMaxSize())
+        VideoSurface(player, ui.playing, Modifier.fillMaxSize())
         AnimatedVisibility(controls, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.4f))) {
                 Row(Modifier.fillMaxWidth().padding(16.dp).align(Alignment.TopStart),
