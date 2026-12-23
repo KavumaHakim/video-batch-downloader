@@ -73,6 +73,7 @@ fun HomeScreen(
     onOpenDownloads: () -> Unit,
     onOpenPlaylist: (String) -> Unit,
     onOpenFollowing: () -> Unit,
+    onOpenTv: () -> Unit,
     onPlaying: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -156,6 +157,7 @@ fun HomeScreen(
             // The app opens on music, so keep saying it downloads too.
             item(key = "download") { DownloadPromoCard(onOpenDownloads, Modifier.padding(top = 8.dp)) }
             item(key = "following") { FollowingCard(onOpenFollowing, Modifier.padding(top = 8.dp)) }
+            item(key = "tv") { TvCard(onOpenTv, Modifier.padding(top = 8.dp)) }
 
             if (recent.isNotEmpty()) {
                 item(key = "recent-h") { SectionHeader("Recently played") }

@@ -31,6 +31,7 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
@@ -75,6 +76,8 @@ data class PlayItem(
     val artwork: String = "",
     val mime: String = "",
     val pageUrl: String = "",
+    /** What the site of a TV channel wants to be asked with. */
+    val headers: Map<String, String> = emptyMap(),
 ) {
     val audio: Boolean get() = mime.startsWith("audio/") || pageUrl.isNotEmpty()
 
@@ -104,6 +107,7 @@ fun PlayItem.toMediaItem(): MediaItem {
         .setExtras(Bundle().apply {
             putString(EXTRA_MIME, mime)
             putString(EXTRA_PAGE, pageUrl)
+            putBundle(EXTRA_HEADERS, Bundle().apply { headers.forEach(::putString) })
         })
         .build()
     return MediaItem.Builder().setMediaId(uri.toString()).setUri(uri).setMediaMetadata(metadata).build()
@@ -112,6 +116,7 @@ fun PlayItem.toMediaItem(): MediaItem {
 const val EXTRA_MIME = "mime"
 const val CMD_LIKE = "vbd.like"
 const val EXTRA_PAGE = "page"
+private const val EXTRA_HEADERS = "headers"
 const val EXTRA_OPEN_PLAYER = "open_player"
 /** Tries after 2, 4, 8, 16 and 32 seconds: about a minute without a connection. */
 private const val NETWORK_RETRIES = 5
@@ -229,6 +234,7 @@ class PlaybackService : MediaLibraryService() {
         // downloaded one does; with Video off in the player it is sound only.
         val sources = object : MediaSource.Factory by defaults {
             override fun createMediaSource(mediaItem: MediaItem): MediaSource {
+                if (mediaItem.isTv) return channel(mediaItem)
                 val sound = defaults.createMediaSource(mediaItem)
                 val page = mediaItem.localConfiguration?.uri?.let(Streams::pageUrlOf)
                 if (page == null || !wantsPicture(page)) return sound
@@ -377,6 +383,17 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
+    /** A TV channel: live, so never cached. */
+    private fun channel(item: MediaItem): MediaSource {
+        val headers = item.mediaMetadata.extras?.getBundle(EXTRA_HEADERS) ?: Bundle.EMPTY
+        val http = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(20_000)
+            .setDefaultRequestProperties(headers.keySet().associateWith { headers.getString(it).orEmpty() })
+        return HlsMediaSource.Factory(http).createMediaSource(item)
+    }
+
     /** The service is open to every app, but the user's playlists are only for this one, the car and the system. */
     private fun mayBrowse(session: MediaSession, who: MediaSession.ControllerInfo) =
         who.packageName == packageName || who.isTrusted || session.isAutoCompanionController(who) || session.isAutomotiveController(who)
@@ -471,6 +488,15 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun recover(player: ExoPlayer, error: PlaybackException) {
         val item = player.currentMediaItem ?: return
+        if (item.isTv) {
+            // Paused for too long, the channel has moved on: join it where it is now. For the rest, the player
+            // screen says it is off the air, as what follows in the queue was not asked for.
+            if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                player.seekToDefaultPosition()
+                player.prepare()
+            }
+            return
+        }
         val page = Streams.pageUrlOf(item.mediaId) ?: return skip(player, item, error)   // a file, perhaps moved or deleted
         val http = generateSequence(error as Throwable) { it.cause }
             .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()

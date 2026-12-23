@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -94,6 +95,12 @@ private val GUIDES = listOf(
         "The bottom row has shuffle, repeat, speed, lyrics and the queue.",
         "Tap ⬇ to save a song you are streaming, or ♥ to like it.",
     ), "Change how the seek bar looks in ⋮ → **Seek bar style**."),
+    Guide(Icons.Rounded.LiveTv, "Watch live TV", listOf(
+        "On **Home**, tap **Live TV**.",
+        "Browse by **Country**, **Category** or **Language**, then tap the name below to pick another one.",
+        "Tap a channel to watch it. If there is no picture, tap **Video** at the top of the player.",
+        "If a channel doesn't play, it may be off the air or closed to your country. Try another one.",
+    ), "The channels are free ones collected by the iptv-org and Free-TV projects. The app doesn't run them. TV uses a lot of mobile data."),
     Guide(Icons.Rounded.Mic, "Sing karaoke", listOf(
         "Play a song, open the player and swipe the cover to the lyrics.",
         "Tap **Karaoke**. The singing is turned down and the words get bigger.",

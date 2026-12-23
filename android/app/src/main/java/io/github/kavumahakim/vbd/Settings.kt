@@ -53,6 +53,8 @@ data class Settings(
     val seekSize: Float = 1f,
     /** Decibels for each of Equalizer.BANDS. */
     val equalizer: String = Equalizer.FLAT,
+    /** The TV list last chosen, such as "countries/ug"; empty is the phone's own country. */
+    val tvList: String = "",
 ) {
     /** One line describing what Start download will produce, e.g. "MP4 · H.264 · 1080p". */
     val summary: String
@@ -112,6 +114,7 @@ object SettingsStore {
             seekMotion = prefs.getString("seekMotion", d.seekMotion) ?: d.seekMotion,
             seekSize = prefs.getFloat("seekSize", d.seekSize).coerceIn(0.7f, 1.5f),
             equalizer = prefs.getString("equalizer", d.equalizer) ?: d.equalizer,
+            tvList = prefs.getString("tvList", d.tvList) ?: d.tvList,
         )
     }
 
@@ -151,6 +154,7 @@ object SettingsStore {
             .putString("seekMotion", s.seekMotion)
             .putFloat("seekSize", s.seekSize)
             .putString("equalizer", s.equalizer)
+            .putString("tvList", s.tvList)
             .apply()
     }
 }

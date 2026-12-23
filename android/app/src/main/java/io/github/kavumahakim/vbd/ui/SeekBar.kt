@@ -275,6 +275,11 @@ internal fun DrawScope.drawSeek(style: String, f: SeekFrame) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SeekBar(player: Player, ui: PlayerUi, onDark: Boolean = false) {
+    if (ui.live) {
+        Text("Live", style = MaterialTheme.typography.labelLarge,
+            color = if (onDark) Color.White else MaterialTheme.colorScheme.primary)
+        return
+    }
     val look by SettingsStore.state.collectAsState()
     val scope = rememberCoroutineScope()
     var dragging by remember { mutableStateOf(false) }

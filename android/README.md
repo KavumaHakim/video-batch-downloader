@@ -65,6 +65,11 @@ way as on the desktop app.
   same speed, and has a five-band equalizer with presets such as Full bass & treble.
 - **Sleep timer** (player ⋮) pauses after 5 to 90 minutes, or when the song ends.
 - **Home-screen widget** with the cover, like, play and next.
+- **Live TV:** free channels from around the world, from **Home**. Browse them by country, category or
+  language, and search by name or kind. The lists come from [iptv-org](https://github.com/iptv-org/iptv)
+  and [Free-TV](https://github.com/Free-TV/IPTV), and each channel plays straight from its own
+  sender, so some are off the air or closed to some countries. Many channels are only sent over
+  plain http, so the app allows it.
 - **Following:** follow YouTube channels, artists and playlists from **Home**. The app looks
   for new uploads every six hours, even while it is closed, and notifies you. Switch one on to
   download its new uploads by itself, on Wi-Fi only.

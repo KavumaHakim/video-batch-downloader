@@ -63,6 +63,7 @@ class PlayItem:
     has_video: bool = True
     webpage: str = ""          # the page yt-dlp found, e.g. the video behind a search
     codec: str = ""            # set when the picture is in a codec the player cannot decode
+    live: bool = False         # a TV channel: page_url is the stream itself, and it never ends
 
     @property
     def is_stream(self) -> bool:

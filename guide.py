@@ -53,6 +53,12 @@ GUIDES = (
         "Press **Add selected to queue** to download them, or **Play** to stream them without saving.",
         "If you added them to the queue, press **Start download**.",
     ), link="Search"),
+    Guide("Watch live TV", (
+        "Open **TV** and choose to browse by **Country**, **Category** or **Language**, then pick one.",
+        "Type in the box to find a channel by name, country or kind, such as news.",
+        "Double-click a channel to watch it. It can take a few seconds to start.",
+        "If it doesn't play, it may be off the air or closed to your country. Try another one.",
+    ), "The channels are free ones collected by the iptv-org and Free-TV projects. The app doesn't run them.", "TV"),
     Guide("Play videos and music", (
         "Press **Play** on a finished card, or open **Player** at the top of the window.",
         "Click the progress bar to jump, and double-click the picture for full screen.",

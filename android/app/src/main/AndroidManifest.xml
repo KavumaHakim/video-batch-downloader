@@ -16,6 +16,8 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
+    <!-- usesCleartextTraffic: about a fifth of the free TV channels are only sent over plain http.
+         Everything the app itself asks for is https. -->
     <!-- MissingIntentFilterForMediaSearch: the car menu has no search, so voice search is not offered. -->
     <application
         android:name=".VbdApp"
@@ -26,6 +28,7 @@
         android:requestLegacyExternalStorage="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.Vbd"
+        android:usesCleartextTraffic="true"
         tools:ignore="MissingIntentFilterForMediaSearch"
         tools:targetApi="36">
 
