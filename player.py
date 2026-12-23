@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import bisect
 import logging
+import math
 import random
 import re
 import time
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, QTemporaryDir, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QBrush, QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QImage, QKeySequence,
     QPainter, QPainterPath, QPen, QPixmap, QShortcut,
@@ -29,8 +30,10 @@ from PySide6.QtWidgets import (
 
 from downloader import best_thumbnail, yt_dlp
 import song_info
+from karaoke import LONGEST_MS, KaraokeMaker, SoundWant
 from transcode import Transcoder, codec_label, video_codec
-from media_files import MEDIA_FILTER, PlayItem
+from media_files import MEDIA_FILTER, PlayItem, file_title
+from sound_panel import FLAT, SoundPanel, parse_gains
 import worker_threads
 
 # The video and the separate audio of a stream are two players. A small drift
@@ -63,6 +66,8 @@ GLYPHS.update({
 REPEAT_MODES = ("off", "all", "one")
 SPEEDS = (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
 RADIO_SIZE = 25
+MAX_FAILED = 3              # this many items failing in a row stops the queue
+KARAOKE_MAX_VOICE = 50      # percent of the singer the slider can keep
 VIDEO_ID = re.compile(r"(?:[?&]v=|youtu\.be/|/shorts/)([\w-]{11})")
 
 
@@ -79,6 +84,14 @@ PLAYER_STYLE = """
 QWidget#playerRoot { background: #0d1117; }
 QFrame#stage { background: #010409; border: none; }
 QFrame#controls { background: #161b22; border-top: 1px solid #30363d; }
+QFrame#soundPanel { background: #161b22; border: 1px solid #30363d; }
+QFrame#soundPanel QToolButton { background: #21262d; color: #f0f6fc; border: 1px solid #30363d; border-radius: 6px; min-width: 28px; min-height: 28px; font-size: 12pt; }
+QFrame#soundPanel QToolButton:hover { background: #30363d; }
+QFrame#soundPanel QToolButton:disabled { color: #484f58; }
+QSlider::groove:vertical { width: 4px; background: #30363d; border-radius: 2px; }
+QSlider::add-page:vertical { background: #58a6ff; border-radius: 2px; }
+QSlider::sub-page:vertical { background: #30363d; border-radius: 2px; }
+QSlider::handle:vertical { background: #f0f6fc; width: 14px; height: 14px; margin: 0 -5px; border-radius: 7px; }
 QFrame#queuePanel { background: #161b22; border-left: 1px solid #30363d; }
 QLabel#nowTitle { color: #f0f6fc; font-weight: 600; font-size: 10.5pt; }
 QLabel#nowSub, QLabel#time, QLabel#queueHead { color: #8b949e; font-size: 9pt; }
@@ -116,6 +129,7 @@ QListWidget#queue::item:selected { background: #1c2b3d; color: #f0f6fc; }
 QToolButton#text:checked { color: #58a6ff; }
 
 QListWidget#lyrics { background: #010409; border: none; outline: none; color: #6e7681; font-size: 17pt; font-weight: 600; padding: 24px 0; }
+QListWidget#lyrics[karaoke="true"] { font-size: 28pt; }
 QListWidget#lyrics::item { padding: 6px 24px; border-radius: 8px; }
 QListWidget#lyrics::item:hover { background: #0d1117; }
 QListWidget#lyrics::item:selected { background: transparent; color: #f0f6fc; }
@@ -584,11 +598,12 @@ class PlayerWindow(QWidget):
     """A window of its own, so it can sit beside the downloader or go fullscreen."""
 
     volume_changed = Signal(int)
+    equalizer_changed = Signal(str)
     file_replaced = Signal(str, str)        # old path, new path, after a conversion
     download_requested = Signal(str, str)   # page URL, title: save what is streaming
 
     def __init__(self, logger: logging.Logger, volume: int = 80, icon: Any = None,
-                 ffmpeg_locator: Callable[[], str | None] | None = None) -> None:
+                 ffmpeg_locator: Callable[[], str | None] | None = None, equalizer: str = "") -> None:
         super().__init__(None, Qt.WindowType.Window)
         self.logger = logger
         self._find_ffmpeg = ffmpeg_locator or (lambda: None)
@@ -623,10 +638,24 @@ class PlayerWindow(QWidget):
         self._lookups: set[Lookup] = set()
         self._lyrics_on = False
         self._lyrics_token = 0
+        self._karaoke_dir = QTemporaryDir()
+        self._karaoke_count = 0             # names each version made: Windows won't replace one in use
+        self._karaoke_maker: KaraokeMaker | None = None
+        self._karaoke_voice = 0             # percent of the singer kept as a guide
+        # version -> its file, for what plays now and next; "" when it couldn't be made.
+        self._karaoke_ready: dict[SoundWant, str] = {}
+        self._no_karaoke: dict[str, str] = {}   # item key -> why, for one whose key or equalizer still works
+        self._key = 0                       # semitones; back to 0 when the app restarts
+        self._gains = parse_gains(equalizer)
+        self._sleep_at: float | None = None     # time.monotonic() to pause at
+        self._sleep_after_song = False
+        self._karaoke_resolving = ""        # the next stream, while its link is fetched ahead
+        self._karaoke_playing = False       # the companion is that version, and the item's own sound is off
         self._lyric_times: list[int] = []   # when each line of time-stamped lyrics starts
         self._net = QNetworkAccessManager(self)
         self._icon_font = self._pick_icon_font()
 
+        self._muted = False
         self.audio_out = QAudioOutput(self)
         self.player = QMediaPlayer(self)
         self.player.setAudioOutput(self.audio_out)
@@ -652,6 +681,11 @@ class PlayerWindow(QWidget):
         self._sync_timer = QTimer(self)
         self._sync_timer.setInterval(400)
         self._sync_timer.timeout.connect(self._sync_companion)
+        self._failed_in_a_row = 0
+        self._skip_timer = QTimer(self)         # leaves time to read why an item would not play
+        self._skip_timer.setSingleShot(True)
+        self._skip_timer.setInterval(2500)
+        self._skip_timer.timeout.connect(self._skip_broken)
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.setInterval(CONTROLS_HIDE_MS)
@@ -764,6 +798,8 @@ class PlayerWindow(QWidget):
         bar.addWidget(self.fwd_btn)
         bar.addWidget(self.next_btn)
         bar.addSpacing(10)
+        more = QHBoxLayout()            # a row of its own: with the rest, narrow windows cut the words off
+        more.setSpacing(4)
 
         now = QVBoxLayout()
         now.setSpacing(0)
@@ -790,7 +826,30 @@ class PlayerWindow(QWidget):
         self.edit_lyrics_btn = self._text_button("Edit", "Add or time this song's lyrics yourself")
         self.edit_lyrics_btn.clicked.connect(self._edit_lyrics)
         self.edit_lyrics_btn.hide()
+        self.karaoke_btn = self._text_button("Karaoke", "Turn the singing down and show big lyrics (R)")
+        self.karaoke_btn.setCheckable(True)
+        self.karaoke_btn.toggled.connect(self._set_karaoke)
         self.speed_btn = self._text_button(speed_label(1.0), "Playback speed")
+        self.sound_btn = self._text_button("Sound", "Key and equalizer (E)")
+        self.sound_btn.clicked.connect(lambda: self.sound_panel.open_over(self.sound_btn))
+        self.sound_panel = SoundPanel(self, self._gains)
+        self._sound_timer = QTimer(self)        # as with the singer: wait until the sliders rest
+        self._sound_timer.setSingleShot(True)
+        self._sound_timer.setInterval(400)
+        self._sound_timer.timeout.connect(self._sound_chosen)
+        self.sound_panel.changed.connect(self._sound_timer.start)
+        self.sleep_btn = self._text_button("Sleep", "Stop playing after a while")
+        sleep_menu = QMenu(self.sleep_btn)
+        for minutes in (15, 30, 45, 60, 90):
+            sleep_menu.addAction(f"In {minutes} minutes", lambda m=minutes: self.set_sleep(m))
+        sleep_menu.addAction("When this one ends", lambda: self.set_sleep(after_song=True))
+        sleep_menu.addSeparator()
+        sleep_menu.addAction("Off", self.set_sleep)
+        self.sleep_btn.setMenu(sleep_menu)
+        self.sleep_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._sleep_timer = QTimer(self)
+        self._sleep_timer.setInterval(1000)
+        self._sleep_timer.timeout.connect(self._sleep_tick)
         speed_menu = QMenu(self.speed_btn)
         for rate in SPEEDS:
             speed_menu.addAction(speed_label(rate), lambda r=rate: self.set_speed(r))
@@ -812,10 +871,48 @@ class PlayerWindow(QWidget):
         self.queue_btn.toggled.connect(self._toggle_queue)
         self.full_btn = self._icon_button("full", "Fullscreen (F)")
         self.full_btn.clicked.connect(self.toggle_fullscreen)
-        for widget in (self.download_btn, self.lyrics_btn, self.edit_lyrics_btn, self.shuffle_btn, self.repeat_btn, self.speed_btn,
-                       self.mute_btn, self.volume, self.queue_btn, self.full_btn):
+        for widget in (self.lyrics_btn, self.edit_lyrics_btn, self.karaoke_btn, self.sound_btn, self.speed_btn, self.sleep_btn):
+            more.addWidget(widget)
+        more.addStretch(1)
+        for widget in (self.download_btn, self.shuffle_btn, self.repeat_btn,                       self.mute_btn, self.volume, self.queue_btn, self.full_btn):
             bar.addWidget(widget)
         cl.addLayout(bar)
+        cl.addLayout(more)
+        self.karaoke_note = QLabel()
+        self.karaoke_note.setObjectName("nowSub")
+        self.karaoke_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.karaoke_note.setWordWrap(True)
+        self.karaoke_note.setContentsMargins(12, 8, 12, 8)
+        self.karaoke_note.hide()
+        main.addWidget(self.karaoke_note)
+        self.voice_row = QWidget()
+        voice_line = QHBoxLayout(self.voice_row)
+        voice_line.setContentsMargins(12, 4, 12, 4)
+        voice_name = QLabel("Singer")
+        voice_name.setObjectName("nowSub")
+        self.voice = QSlider(Qt.Orientation.Horizontal)
+        self.voice.setObjectName("volume")
+        self.voice.setAccessibleName("How much of the singer to keep")
+        self.voice.setToolTip("Keep a little of the singer as a guide")
+        self.voice.setRange(0, KARAOKE_MAX_VOICE)
+        self.voice.setFixedWidth(140)
+        self.voice.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.voice.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.voice_value = QLabel("0%")
+        self.voice_value.setObjectName("nowSub")
+        self.voice.valueChanged.connect(lambda value: self.voice_value.setText(f"{value}%"))
+        # Each level is a version of its own to make, so wait until the slider rests.
+        self._voice_timer = QTimer(self)
+        self._voice_timer.setSingleShot(True)
+        self._voice_timer.setInterval(400)
+        self._voice_timer.timeout.connect(self._voice_chosen)
+        self.voice.valueChanged.connect(lambda _value: self._voice_timer.start())
+        voice_line.addStretch(1)
+        for widget in (voice_name, self.voice, self.voice_value):
+            voice_line.addWidget(widget)
+        voice_line.addStretch(1)
+        self.voice_row.hide()
+        main.addWidget(self.voice_row)
         main.addWidget(self.controls)
         root.addLayout(main, 1)
 
@@ -879,6 +976,8 @@ class PlayerWindow(QWidget):
             (Qt.Key.Key_Escape, self._leave_fullscreen),
             (Qt.Key.Key_Q, lambda: self.queue_btn.toggle()),
             (Qt.Key.Key_Y, lambda: self.lyrics_btn.toggle()),
+            (Qt.Key.Key_R, lambda: self.karaoke_btn.toggle()),
+            (Qt.Key.Key_E, self.sound_btn.click),
             (Qt.Key.Key_S, lambda: self.shuffle_btn.toggle()),
             (Qt.Key.Key_BracketLeft, lambda: self._step_speed(-1)),
             (Qt.Key.Key_BracketRight, lambda: self._step_speed(1)),
@@ -1022,7 +1121,7 @@ class PlayerWindow(QWidget):
     def open_files(self) -> None:
         start = str(Path(self.current.path).parent) if self.current and self.current.path else ""
         paths, _ = QFileDialog.getOpenFileNames(self, "Add media files", start, MEDIA_FILTER)
-        items = [PlayItem(title=Path(path).stem, path=path) for path in paths]
+        items = [PlayItem(title=file_title(path), path=path) for path in paths]
         if items:
             if self.current is None:
                 self.play_items(items)
@@ -1034,7 +1133,8 @@ class PlayerWindow(QWidget):
         if not 0 <= index < len(self.items):
             return
         item = self.items[index]
-        self.stop()
+        # What was being prepared for this very item is still wanted.
+        self.stop(keep_karaoke=self._karaoke_maker is not None and self._karaoke_maker.want == self._karaoke_want(item))
         self.current = item
         self._restyle_queue()
         self.queue.setCurrentRow(index)
@@ -1054,10 +1154,12 @@ class PlayerWindow(QWidget):
             if not Path(item.path).is_file():
                 self.art.set_message("That file is no longer where it was saved.", error=True)
                 self.stack.setCurrentWidget(self.art)
+                self._skip_timer.start()
                 return
             self._load(QUrl.fromLocalFile(item.path))
             self._fetch_lyrics(item)
         elif item.resolved:
+            self._fetch_cover(item)     # not looked up yet when the link was fetched ahead for karaoke
             self._fetch_lyrics(item)
             self._load(QUrl(item.video_url), QUrl(item.audio_url) if item.audio_url else None)
         else:
@@ -1087,22 +1189,11 @@ class PlayerWindow(QWidget):
         item = self.current
         if token != self._token or item is None or not item.is_stream:
             return
-        item.video_url, item.audio_url = data["video_url"], data["audio_url"]
-        item.has_video = bool(data["has_video"])
-        item.webpage = data.get("webpage") or item.webpage
-        item.resolved_at = time.time()
-        if data.get("title") and (not item.title or item.title == item.page_url):
-            item.title = data["title"]
-            self.now_title.setText(item.title)
-        if data.get("thumbnail") and not item.thumbnail:
-            item.thumbnail = data["thumbnail"]
-        if data.get("uploader") and not item.subtitle:
-            item.subtitle = f"Streaming · {data['uploader']}"
+        subtitle = item.subtitle
+        self._fill_in(item, data)
+        self.now_title.setText(item.title)
+        if item.subtitle != subtitle:
             self.now_sub.setText(item.subtitle)
-        item.artist = data.get("artist") or item.artist
-        if data.get("track"):
-            item.track = data["track"]
-        item.duration = data.get("duration") or 0
         self._fetch_cover(item)
         self._fetch_lyrics(item)
         self.art.show_item(item.title, self._describe(item), self._thumb_for(item))
@@ -1110,12 +1201,43 @@ class PlayerWindow(QWidget):
         self._restyle_queue()
         self._load(QUrl(item.video_url), QUrl(item.audio_url) if item.audio_url else None)
 
+    @staticmethod
+    def _fill_in(item: PlayItem, data: dict) -> None:
+        """Put what a stream resolved to into its queue entry."""
+        item.video_url, item.audio_url = data["video_url"], data["audio_url"]
+        item.has_video = bool(data["has_video"])
+        item.webpage = data.get("webpage") or item.webpage
+        item.resolved_at = time.time()
+        if data.get("title") and (not item.title or item.title == item.page_url):
+            item.title = data["title"]
+        if data.get("thumbnail") and not item.thumbnail:
+            item.thumbnail = data["thumbnail"]
+        if data.get("uploader") and not item.subtitle:
+            item.subtitle = f"Streaming · {data['uploader']}"
+        item.artist = data.get("artist") or item.artist
+        if data.get("track"):
+            item.track = data["track"]
+        item.duration = data.get("duration") or 0
+
     def _stream_failed(self, token: int, message: str) -> None:
         if token != self._token:
             return
         self.art.set_message(f"Can't stream this: {message}", error=True)
         self.stack.setCurrentWidget(self.art)
         self._update_controls()
+        self._skip_timer.start()
+
+    def _skip_broken(self) -> None:
+        """On to the next item. After a few failures in a row the fault is not the items': stop there."""
+        if (self.current is None or self.current.codec      # its picture can still be converted
+                or self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState):
+            return
+        self._failed_in_a_row += 1
+        index = self._neighbour(1)
+        if self._failed_in_a_row >= MAX_FAILED or index < 0 or self.items[index] is self.current:
+            self._failed_in_a_row = 0
+            return
+        self.play_index(index)
 
     def _load(self, source: QUrl, audio: QUrl | None = None) -> None:
         self._want_play = True
@@ -1128,6 +1250,7 @@ class PlayerWindow(QWidget):
         self._watch_video()
         self._choose_stage()
         self._maybe_start()
+        self._make_karaoke()
 
     def _ready(self, player: QMediaPlayer) -> bool:
         return player.mediaStatus() in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia,
@@ -1169,9 +1292,10 @@ class PlayerWindow(QWidget):
         else:
             self.play()
 
-    def stop(self) -> None:
+    def stop(self, keep_karaoke: bool = False) -> None:
         self._token += 1            # a stream still resolving is no longer wanted
         self._want_play = False
+        self._skip_timer.stop()
         self._sync_timer.stop()
         self.player.stop()
         self.player.setSource(QUrl())
@@ -1179,6 +1303,11 @@ class PlayerWindow(QWidget):
         self.companion.setSource(QUrl())
         self.companion.setPlaybackRate(1.0)
         self._companion_active = False
+        if not keep_karaoke:
+            self._stop_karaoke_maker()
+        self._karaoke_playing = False
+        self._apply_mute()
+        self._karaoke_note("")
         self.seek.setRange(0, 0)
         self.time_label.setText("0:00")
         self.length_label.setText("0:00")
@@ -1272,6 +1401,7 @@ class PlayerWindow(QWidget):
         self.stop()
         if self._transcoder is not None and self._transcoder.isRunning():
             self._transcoder.cancel()
+        self._karaoke_dir.remove()
 
     # ---------------------------------------------------------- feedback
     def _status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
@@ -1403,6 +1533,9 @@ class PlayerWindow(QWidget):
         self._sync_timer.stop()
         if self._companion_active:
             self.companion.pause()
+        if self._sleep_after_song:
+            self.set_sleep()
+            return
         if self.repeat == "one":
             self._seek_to(0)
             self.play()
@@ -1421,13 +1554,22 @@ class PlayerWindow(QWidget):
         self.art.set_message(f"Playback failed: {message}" if message else "Playback failed.", error=True)
         self.stack.setCurrentWidget(self.art)
         self._update_controls()
+        self._skip_timer.start()
 
     def _companion_error(self, _error: QMediaPlayer.Error, message: str) -> None:
         self.logger.warning("Player audio error: %s", message)
+        if self._karaoke_playing:
+            self._swap_sound(self.current.audio_url if self.current else "", karaoke=False)
+            if self.current is not None:
+                self._karaoke_ready.pop(self._karaoke_want(self.current), None)
+            self._karaoke_note("The changed sound couldn't be played")
+            return
         self._companion_active = False
         self.now_sub.setText("Playing without sound: the audio stream failed")
 
     def _position_changed(self, position: int) -> None:
+        if position > 1000:
+            self._failed_in_a_row = 0       # it did play for a while
         if not self.seek.isSliderDown():
             self.seek.setValue(position)
             self.time_label.setText(format_clock(position))
@@ -1442,6 +1584,8 @@ class PlayerWindow(QWidget):
     def _duration_changed(self, duration: int) -> None:
         self.seek.setRange(0, max(0, duration))
         self.length_label.setText(format_clock(duration))
+        if duration > 0 and not self._karaoke_playing:
+            self._make_karaoke()        # waits for the length of a stream that didn't give one
 
     def _choose_stage(self) -> None:
         item = self.current
@@ -1461,6 +1605,187 @@ class PlayerWindow(QWidget):
         self.stack.setCurrentWidget(self.video if show_video else self.lyrics_view if lyrics else self.art)
         self.edit_lyrics_btn.setVisible(bool(lyrics))
 
+    # ------------------------------------------------------------ karaoke
+    def _set_karaoke(self, on: bool) -> None:
+        self.lyrics_view.setProperty("karaoke", on)
+        self.lyrics_view.style().unpolish(self.lyrics_view)
+        self.lyrics_view.style().polish(self.lyrics_view)
+        self.lyrics_view.scheduleDelayedItemsLayout()
+        self.lyrics_view.setCurrentRow(-1)      # the next position scrolls back to the line playing
+        self.voice_row.setVisible(on)
+        if on:
+            self.lyrics_btn.setChecked(True)
+        self._make_karaoke()
+
+    def _karaoke_note(self, text: str) -> None:
+        self.karaoke_note.setText(text)
+        self.karaoke_note.setVisible(bool(text))
+
+    def _make_karaoke(self) -> None:
+        """Play the current item with its sound changed (karaoke, key, equalizer), once that version is made.
+
+        What plays now goes on meanwhile.
+        """
+        item = self.current
+        if item is None:
+            return
+        want = self._karaoke_want(item)
+        length = self.player.duration() or item.duration * 1000
+        if self._unchanged(want) or length > LONGEST_MS:
+            self._stop_karaoke_maker()
+            self._karaoke_note("This is too long to change the sound of" if not self._unchanged(want)
+                               else self._no_karaoke.get(item.key, "") if self.karaoke_btn.isChecked() else "")
+            if self._karaoke_playing:
+                self._swap_sound(item.audio_url, karaoke=False)
+            return
+        if self.player.source().isEmpty() or (item.is_stream and not length):
+            return
+        working = "Changing the sound…" if want[1] is None else "Turning the singing down…"
+        if self._karaoke_maker is not None and self._karaoke_maker.want == want:
+            self._karaoke_note(working)
+            return                      # begun while the song before it played
+        self._stop_karaoke_maker()
+        if self._karaoke_ready.get(want):
+            self._play_karaoke(self._karaoke_ready[want])
+            return
+        ffmpeg = self._find_ffmpeg()
+        if not ffmpeg:
+            self._karaoke_note("Changing the sound needs FFmpeg. Get it in Settings")
+            return
+        self._karaoke_note(working)
+        self._start_karaoke_maker(ffmpeg, item)
+
+    def _karaoke_want(self, item: PlayItem) -> SoundWant:
+        karaoke = self.karaoke_btn.isChecked() and item.key not in self._no_karaoke
+        return item.key, self._karaoke_voice if karaoke else None, self._key, self._gains
+
+    @staticmethod
+    def _unchanged(want: SoundWant) -> bool:
+        return want[1:] == (None, 0, FLAT)
+
+    def _sound_chosen(self) -> None:
+        if (self.sound_panel.key, self.sound_panel.gains) == (self._key, self._gains):
+            return
+        self._key = self.sound_panel.key
+        if self.sound_panel.gains != self._gains:
+            self._gains = self.sound_panel.gains
+            self.equalizer_changed.emit(",".join(map(str, self._gains)))
+        self._make_karaoke()
+
+    def _voice_chosen(self) -> None:
+        if self.voice.value() != self._karaoke_voice:
+            self._karaoke_voice = self.voice.value()
+            self._make_karaoke()        # what plays now stays on until the new version is made
+
+    def _prepare_next_karaoke(self) -> None:
+        """Make the next item's version while this one plays, so it starts with its sound changed."""
+        if self._karaoke_maker is not None:
+            return
+        index = self._neighbour(1)
+        item = self.items[index] if index >= 0 else None
+        if item is None or item is self.current or self._karaoke_want(item) in self._karaoke_ready or self._converting(item):
+            return
+        if self._unchanged(self._karaoke_want(item)) or item.duration * 1000 > LONGEST_MS:
+            return
+        if item.is_stream and item.resolved and not item.duration:
+            return                      # its length is only known once it plays
+        ffmpeg = self._find_ffmpeg()
+        if not ffmpeg:
+            return
+        if item.path or item.resolved:
+            self._start_karaoke_maker(ffmpeg, item)
+        elif item.key != self._karaoke_resolving:       # asked once: a failure shows when the item's turn comes
+            self._karaoke_resolving = item.key
+
+            def done(_token: int, data: Any) -> None:
+                if not data or item.resolved or item is self.current:
+                    return
+                self._karaoke_resolving = ""
+                self._fill_in(item, data)
+                self._restyle_queue()
+                if self._karaoke_playing:
+                    self._prepare_next_karaoke()
+
+            self._look_up(0, lambda: resolve_stream(item.page_url, item.audio_only, self.logger), done)
+
+    def _start_karaoke_maker(self, ffmpeg: str, item: PlayItem) -> None:
+        self._karaoke_count += 1
+        target = Path(self._karaoke_dir.filePath(f"{self._karaoke_count}.flac"))
+        maker = KaraokeMaker(ffmpeg, item.path or item.audio_url or item.video_url, target, self._karaoke_want(item), self.logger)
+        maker.done.connect(self._karaoke_made)
+        maker.failed.connect(self._karaoke_failed)
+        maker.finished.connect(maker.deleteLater)
+        worker_threads.track(maker, maker.cancel)
+        self._karaoke_maker = maker
+        maker.start()
+
+    def _stop_karaoke_maker(self) -> None:
+        if self._karaoke_maker is not None:
+            self._karaoke_maker.done.disconnect()
+            self._karaoke_maker.failed.disconnect()
+            self._karaoke_maker.cancel()
+            self._karaoke_maker = None
+
+    def _karaoke_made(self, path: str) -> None:
+        maker = self._karaoke_maker
+        if maker is None or str(maker.target) != path:      # one stopped as it finished
+            return
+        self._karaoke_maker = None
+        self._karaoke_ready[maker.want] = path
+        if self.current is None or self.player.source().isEmpty():
+            return                      # its item is still loading, and asks for it then
+        if maker.want == self._karaoke_want(self.current):
+            self._play_karaoke(path)
+        else:
+            self._prepare_next_karaoke()    # the queue may have changed meanwhile
+
+    def _play_karaoke(self, path: str) -> None:
+        self._karaoke_note(self._no_karaoke.get(self.current.key, "") if self.current and self.karaoke_btn.isChecked() else "")
+        self._swap_sound(QUrl.fromLocalFile(path), karaoke=True)
+        # Only what plays now and next is kept: each version is about 30 MB.
+        index = self._neighbour(1)
+        keep = {self._karaoke_want(item) for item in (self.current, self.items[index] if index >= 0 else None) if item}
+        self._karaoke_ready = {want: made for want, made in self._karaoke_ready.items() if want in keep}
+        kept = {Path(made) for made in self._karaoke_ready.values() if made}
+        for old in Path(self._karaoke_dir.path()).glob("*.flac"):
+            if old not in kept:
+                try:
+                    old.unlink()
+                except OSError:         # still being let go of; the next one clears it
+                    pass
+        self._prepare_next_karaoke()
+
+    def _karaoke_failed(self, reason: str) -> None:
+        maker = self._karaoke_maker
+        if maker is None or self.sender() is not maker:
+            return
+        self._karaoke_maker = None
+        self._karaoke_ready[maker.want] = ""
+        key, voice, *rest = maker.want
+        if voice is not None and rest != [0, FLAT]:
+            self._no_karaoke[key] = reason      # the key and the equalizer still work on it
+            if self.current is not None and self.current.key == key:
+                self._make_karaoke()
+            else:
+                self._prepare_next_karaoke()
+            return
+        if self.current is not None and maker.want == self._karaoke_want(self.current):
+            self._karaoke_note(reason)
+            self._prepare_next_karaoke()
+
+    def _swap_sound(self, audio: QUrl | str, karaoke: bool) -> None:
+        """Change where the sound comes from mid-play; an empty audio is the item's own."""
+        self._karaoke_playing = karaoke
+        self.companion.stop()
+        self.companion.setSource(QUrl(audio))
+        self.companion.setPlaybackRate(self.rate)
+        self._companion_active = bool(audio)
+        self._apply_mute()
+        if self._companion_active and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.companion.setPosition(self.player.position())
+            self.companion.play()
+            self._sync_timer.start()
+
     # ------------------------------------------------------ cover and lyrics
     def _look_up(self, token: int, work: Callable[[], Any], done: Callable[[int, Any], None]) -> None:
         lookup = Lookup(token, work)
@@ -1475,7 +1800,7 @@ class PlayerWindow(QWidget):
         """Artist, title and length in seconds for the lookups."""
         title = item.track or item.title
         if item.path:
-            title = Path(item.path).stem if title == Path(item.path).name else title
+            title = file_title(item.path) if title == Path(item.path).name else title
         duration = item.duration or self.player.duration() / 1000 or None
         return item.artist, title, duration
 
@@ -1585,6 +1910,8 @@ class PlayerWindow(QWidget):
         self.seek.setEnabled(self.player.isSeekable())
         if self.isFullScreen() and not playing:
             self._show_chrome()
+        if self._karaoke_playing:
+            self._prepare_next_karaoke()        # the queue may have a new next item
 
     # ------------------------------------------------------------- volume
     def _set_volume(self, value: int) -> None:
@@ -1596,23 +1923,52 @@ class PlayerWindow(QWidget):
         level = (value / 100) ** 2
         self.audio_out.setVolume(level)
         self.companion_out.setVolume(level)
-        if value and self.audio_out.isMuted():
+        if value and self._muted:
             self._mute(False)
         self._update_mute_icon()
         self.volume_changed.emit(value)
 
     def toggle_mute(self) -> None:
-        self._mute(not self.audio_out.isMuted())
+        self._mute(not self._muted)
 
     def _mute(self, muted: bool) -> None:
-        self.audio_out.setMuted(muted)
-        self.companion_out.setMuted(muted)
+        self._muted = muted
+        self._apply_mute()
         self._update_mute_icon()
 
+    def _apply_mute(self) -> None:
+        self.audio_out.setMuted(self._muted or self._karaoke_playing)
+        self.companion_out.setMuted(self._muted)
+
     def _update_mute_icon(self) -> None:
-        silent = self.audio_out.isMuted() or self.volume.value() == 0
+        silent = self._muted or self.volume.value() == 0
         self.mute_btn.setText(self._glyph("mute" if silent else "volume"))
         self.mute_btn.setToolTip("Unmute (M)" if silent else "Mute (M)")
+
+    # -------------------------------------------------------- sleep timer
+    def set_sleep(self, minutes: int = 0, after_song: bool = False) -> None:
+        """Stop playing in so many minutes, or when this item ends; with neither, never mind."""
+        self._sleep_after_song = after_song
+        self._sleep_at = time.monotonic() + minutes * 60 if minutes else None
+        if minutes:
+            self._sleep_timer.start()
+        else:
+            self._sleep_timer.stop()
+        self._show_sleep()
+
+    def _show_sleep(self) -> None:
+        left = "" if self._sleep_at is None else f" {max(1, math.ceil((self._sleep_at - time.monotonic()) / 60))} min"
+        self.sleep_btn.setText("Sleep: end" if self._sleep_after_song else "Sleep" + left)
+
+    def _sleep_tick(self) -> None:
+        if self._sleep_at is not None and time.monotonic() >= self._sleep_at:
+            self.set_sleep()
+            if self.player.source().isEmpty():
+                self.stop()             # still fetching the next stream
+                self.art.set_message("")
+            self._want_play = False
+            self.pause()
+        self._show_sleep()
 
     # --------------------------------------------- shuffle, speed, radio
     def _set_shuffle(self, on: bool) -> None:
@@ -1758,11 +2114,13 @@ class PlayerWindow(QWidget):
     def _hide_chrome(self) -> None:
         if self.isFullScreen() and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.controls.setVisible(False)
+            self.voice_row.setVisible(False)
             self.setCursor(Qt.CursorShape.BlankCursor)
             self.video.setCursor(Qt.CursorShape.BlankCursor)
 
     def _show_chrome(self) -> None:
         self.controls.setVisible(True)
+        self.voice_row.setVisible(self.karaoke_btn.isChecked())
         self.unsetCursor()
         self.video.unsetCursor()
 

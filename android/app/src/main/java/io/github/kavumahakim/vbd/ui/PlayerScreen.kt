@@ -19,6 +19,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -65,9 +67,14 @@ import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lyrics
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.ContentCut
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -86,6 +93,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -96,6 +104,7 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -126,6 +135,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -153,14 +163,17 @@ import coil.compose.AsyncImage
 import coil.imageLoader
 import coil.request.ImageRequest
 import io.github.kavumahakim.vbd.Backup
+import io.github.kavumahakim.vbd.Clip
 import io.github.kavumahakim.vbd.Downloads
 import io.github.kavumahakim.vbd.EXTRA_MIME
 import io.github.kavumahakim.vbd.EXTRA_PAGE
 import io.github.kavumahakim.vbd.Library
+import io.github.kavumahakim.vbd.Karaoke
 import io.github.kavumahakim.vbd.Lyrics as SongLyrics
 import io.github.kavumahakim.vbd.MusicStore
 import io.github.kavumahakim.vbd.SearchResult
 import io.github.kavumahakim.vbd.SettingsStore
+import io.github.kavumahakim.vbd.SleepTimer
 import io.github.kavumahakim.vbd.SongInfo
 import io.github.kavumahakim.vbd.Streams
 import io.github.kavumahakim.vbd.Tracks
@@ -196,6 +209,7 @@ data class PlayerUi(
     val index: Int = 0,
     val count: Int = 0,
     val speed: Float = 1f,
+    val pitch: Float = 1f,
     val repeat: Int = Player.REPEAT_MODE_OFF,
     val shuffle: Boolean = false,
     val queue: List<MediaItem> = emptyList(),
@@ -227,19 +241,23 @@ data class PlayerUi(
                 mime = mime,
                 video = size.width > 0 && p.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO),
                 canVideo = if (page.isEmpty()) meta.mediaType == MediaMetadata.MEDIA_TYPE_VIDEO && !mime.startsWith("audio/")
-                    else Backup.handles(page),
+                    else Backup.hasPicture(page),
                 noPicture = p.playbackState == Player.STATE_READY && !p.currentTracks.isEmpty &&
                     !p.currentTracks.containsType(C.TRACK_TYPE_VIDEO),
                 aspect = if (size.width > 0 && size.height > 0) size.width * size.pixelWidthHeightRatio / size.height else 16f / 9f,
                 index = p.currentMediaItemIndex,
                 count = p.mediaItemCount,
                 speed = p.playbackParameters.speed,
+                pitch = p.playbackParameters.pitch,
                 repeat = p.repeatMode,
                 shuffle = p.shuffleModeEnabled,
                 queue = (0 until p.mediaItemCount).map { p.getMediaItemAt(it) },
                 pageUrl = page,
                 error = p.playerError?.let { e ->
-                    generateSequence(e as Throwable) { it.cause }.mapNotNull { it.message }.lastOrNull() ?: e.errorCodeName
+                    val reasons = generateSequence(e as Throwable) { it.cause }.mapNotNull { it.message }.toList()
+                    if (reasons.any(Ytdlp.TURNED_AWAY::containsMatchIn)) "YouTube is refusing this internet connection for now. " +
+                        "Wait a while, or see if it works on another connection. Downloaded songs still play."
+                    else reasons.lastOrNull() ?: e.errorCodeName
                 }.orEmpty(),
             )
         }
@@ -530,20 +548,62 @@ private fun VideoPane(player: Player, ui: PlayerUi, onFullscreen: () -> Unit) {
 /** The song's words; time-stamped ones follow the music, and tapping a line plays from it. */
 @Composable
 private fun LyricsPanel(player: Player, ui: PlayerUi, version: Int, modifier: Modifier = Modifier, onEdit: (text: String) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var moved by remember { mutableIntStateOf(0) }      // bumped when the lines are shifted to fit
     // null while looking; a result holding null when the song has none.
-    val found by produceState<Result<SongLyrics?>?>(null, ui.title, ui.subtitle, ui.duration > 0, version) {
+    val found by produceState<Result<SongLyrics?>?>(null, ui.mediaUri, ui.title, ui.subtitle, ui.duration > 0, version, moved) {
         value = null
+        // The length picks the right version's lyrics; a song that will not load still gets its words.
+        if (ui.duration <= 0) delay(4000)
         value = runCatching {
             withContext(Dispatchers.IO) { SongInfo.lyrics(ui.subtitle, ui.title, ui.duration.takeIf { it > 0 }?.div(1000.0)) }
         }
     }
-    LyricsView(found == null, found?.getOrNull(), ui, { player.currentPosition }, { player.seekTo(it) }, onEdit, modifier)
+    val karaoke by Karaoke.on.collectAsState()
+    val mono by Karaoke.mono.collectAsState()
+    val voice by Karaoke.voice.collectAsState()
+    // Hands are not on the phone while singing.
+    val view = LocalView.current
+    DisposableEffect(karaoke && ui.playing) {
+        view.keepScreenOn = karaoke && ui.playing
+        onDispose { view.keepScreenOn = false }
+    }
+    Column(modifier) {
+        LyricsView(found == null, found?.getOrNull(), ui, { player.currentPosition }, { player.seekTo(it) },
+            onSung = { time ->
+                val lines = SongInfo.shift(found?.getOrNull()?.lines.orEmpty(), time, player.currentPosition)
+                scope.launch {
+                    withContext(Dispatchers.IO) { SongInfo.saveOwn(ui.subtitle, ui.title, lines) }
+                    moved++
+                    Toast.makeText(context, "Lyrics moved to match", Toast.LENGTH_SHORT).show()
+                }
+            }, onEdit,
+            Modifier.weight(1f).fillMaxWidth(), karaoke)
+        if (karaoke && mono) {
+            Text("This recording is mono, so the singing can't be turned down.", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            FilterChip(
+                selected = karaoke, onClick = { Karaoke.on.value = !karaoke }, label = { Text("Karaoke") },
+                leadingIcon = { Icon(Icons.Rounded.Mic, null, Modifier.size(18.dp)) },
+            )
+            if (karaoke && !mono) {
+                Text("Singer", style = MaterialTheme.typography.labelLarge)
+                Slider(voice, { Karaoke.voice.value = it }, valueRange = 0f..Karaoke.MAX_VOICE,
+                    modifier = Modifier.weight(1f).semantics { contentDescription = "How much of the singer to keep" })
+            }
+        }
+    }
 }
 
+/** [onSung] hears the time of a line held down: it is the one being sung right now. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun LyricsView(
-    loading: Boolean, lyrics: SongLyrics?, ui: PlayerUi, position: () -> Long, onSeek: (Long) -> Unit,
-    onEdit: (text: String) -> Unit, modifier: Modifier = Modifier,
+    loading: Boolean, lyrics: SongLyrics?, ui: PlayerUi, position: () -> Long, onSeek: (Long) -> Unit, onSung: (Long) -> Unit,
+    onEdit: (text: String) -> Unit, modifier: Modifier = Modifier, large: Boolean = false,
 ) {
     if (loading) {
         Box(modifier, contentAlignment = Alignment.Center) { CircularProgressIndicator() }
@@ -567,7 +627,8 @@ internal fun LyricsView(
                 drawRect(Brush.verticalGradient(0f to Color.Transparent, 0.1f to Color.Black, 0.88f to Color.Black, 1f to Color.Transparent),
                     blendMode = BlendMode.DstIn)
             }
-        val style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
+        val style = (if (large) MaterialTheme.typography.displaySmall else MaterialTheme.typography.headlineSmall)
+            .copy(fontWeight = FontWeight.Bold)
         if (lyrics.synced) {
             // Read ten times a second: the player's own snapshot is too coarse to land on a line.
             val current by produceState(-1, lyrics, ui.playing, ui.position) {
@@ -592,16 +653,21 @@ internal fun LyricsView(
                         MaterialTheme.colorScheme.onSurface.copy(alpha = if (i == current) 1f else 0.45f), label = "line")
                     Text(words.ifEmpty { "♪" }, style = style, color = color,
                         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                            .clickable { onSeek(time) }.padding(vertical = 8.dp))
+                            .combinedClickable(onLongClickLabel = "This line is being sung now", onLongClick = { onSung(time) }) { onSeek(time) }
+                            .padding(vertical = 8.dp))
                 }
             }
         } else {
             Text(lyrics.plain, style = MaterialTheme.typography.titleLarge.copy(lineHeight = 34.sp),
                 modifier = faded.verticalScroll(rememberScrollState()).padding(vertical = 40.dp))
         }
-        TextButton(onClick = { onEdit(lyrics.source) }, modifier = Modifier.align(Alignment.End)) {
-            Icon(Icons.Rounded.Edit, null, Modifier.size(18.dp))
-            Text(if (lyrics.synced) "Edit" else "Edit or time these", modifier = Modifier.padding(start = 8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(if (lyrics.synced) "Out of time? Hold the line being sung." else "", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+            TextButton(onClick = { onEdit(lyrics.source) }) {
+                Icon(Icons.Rounded.Edit, null, Modifier.size(18.dp))
+                Text(if (lyrics.synced) "Edit" else "Edit or time these", modifier = Modifier.padding(start = 8.dp))
+            }
         }
     }
 }
@@ -644,6 +710,22 @@ private fun LikeButton(player: Player) {
 private fun DownloadButton(ui: PlayerUi) {
     val context = LocalContext.current
     var open by remember { mutableStateOf(false) }
+    var clipAt by remember { mutableStateOf<Int?>(null) }     // where the song was when a clip was asked for
+    fun download(audio: Boolean, clip: Clip? = null) {
+        val page = Streams.known(ui.pageUrl)?.webpage?.ifEmpty { null } ?: ui.pageUrl
+        Downloads.addSearchResults(
+            listOf(SearchResult(ui.title, page, ui.subtitle, ui.duration / 1000.0, null, ui.artwork)),
+            SettingsStore.current.copy(audioOnly = audio), clip = clip,
+        )
+        Toast.makeText(context, "Downloading ${if (clip != null) "a clip" else if (audio) "audio" else "video"}", Toast.LENGTH_SHORT).show()
+    }
+    clipAt?.let { at ->
+        ClipDialog(at, if (ui.duration > 0) minOf(at + 30, (ui.duration / 1000).toInt()) else at + 30,
+            if (SettingsStore.current.audioOnly) "Save audio" else "Save video", onDismiss = { clipAt = null }) {
+            clipAt = null
+            download(SettingsStore.current.audioOnly, it)
+        }
+    }
     Box {
         IconButton(onClick = { open = true }) { Icon(Icons.Rounded.Download, contentDescription = "Download this song") }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
@@ -653,20 +735,20 @@ private fun DownloadButton(ui: PlayerUi) {
                     leadingIcon = { Icon(if (audio) Icons.Rounded.MusicNote else Icons.Rounded.Movie, null) },
                     onClick = {
                         open = false
-                        val page = Streams.known(ui.pageUrl)?.webpage?.ifEmpty { null } ?: ui.pageUrl
-                        Downloads.addSearchResults(
-                            listOf(SearchResult(ui.title, page, ui.subtitle, ui.duration / 1000.0, null, ui.artwork)),
-                            SettingsStore.current.copy(audioOnly = audio),
-                        )
-                        Toast.makeText(context, "Downloading ${if (audio) "audio" else "video"}", Toast.LENGTH_SHORT).show()
+                        download(audio)
                     },
                 )
             }
+            DropdownMenuItem(
+                text = { Text("Only a part…") },
+                leadingIcon = { Icon(Icons.Rounded.ContentCut, null) },
+                onClick = { open = false; clipAt = (ui.position / 1000).toInt() },
+            )
         }
     }
 }
 
-/** ⋮ for the song playing: radio and playlists for a streamed one, other apps for a file. */
+/** ⋮ for the song playing: radio for a streamed one, other apps for a file, playlists for both. */
 @Composable
 private fun MoreMenu(controller: Player, ui: PlayerUi) {
     val context = LocalContext.current
@@ -674,6 +756,10 @@ private fun MoreMenu(controller: Player, ui: PlayerUi) {
     var open by remember { mutableStateOf(false) }
     var addTo by remember { mutableStateOf(false) }
     var styling by remember { mutableStateOf(false) }
+    var sound by remember { mutableStateOf(false) }
+    var sleep by remember { mutableStateOf(false) }
+    var follow by remember { mutableStateOf(false) }
+    val stopAt by SleepTimer.stopAt.collectAsState()
     val song = controller.currentMediaItem?.toSong()
     Box {
         IconButton(onClick = { open = true }) { Icon(Icons.Rounded.MoreVert, contentDescription = "More") }
@@ -706,7 +792,15 @@ private fun MoreMenu(controller: Player, ui: PlayerUi) {
                     leadingIcon = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, null) },
                     onClick = { open = false; addTo = true },
                 )
-            } else {
+                if (song.artist.isNotBlank()) {
+                    DropdownMenuItem(
+                        text = { Text("Follow artist") },
+                        leadingIcon = { Icon(Icons.Rounded.NotificationsActive, null) },
+                        onClick = { open = false; follow = true },
+                    )
+                }
+            }
+            if (!ui.streaming) {
                 DropdownMenuItem(
                     text = { Text("Open in another app") },
                     leadingIcon = { Icon(Icons.AutoMirrored.Rounded.OpenInNew, null) },
@@ -724,13 +818,28 @@ private fun MoreMenu(controller: Player, ui: PlayerUi) {
                 )
             }
             DropdownMenuItem(
+                text = { Text(if (stopAt == SleepTimer.OFF) "Sleep timer" else "Sleep timer · ${SleepTimer.label(stopAt)}") },
+                leadingIcon = { Icon(Icons.Rounded.Bedtime, null) },
+                onClick = { open = false; sleep = true },
+            )
+            DropdownMenuItem(
+                text = { Text("Key and equalizer") },
+                leadingIcon = { Icon(Icons.Rounded.Equalizer, null) },
+                onClick = { open = false; sound = true },
+            )
+            DropdownMenuItem(
                 text = { Text("Seek bar style") },
                 leadingIcon = { Icon(Icons.Rounded.Palette, null) },
                 onClick = { open = false; styling = true },
             )
         }
     }
+    if (sleep) SleepSheet(onDismiss = { sleep = false })
+    if (sound) SoundSheet(controller, ui.pitch, onDismiss = { sound = false })
     if (styling) SeekBarSheet(ui.artwork, onDismiss = { styling = false })
+    if (follow && song != null) {
+        FollowSheet(song.artist, onDismiss = { follow = false }, say = { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() })
+    }
     if (addTo && song != null) {
         AddToPlaylistSheet(listOf(song), onDismiss = { addTo = false },
             say = { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() })
@@ -775,10 +884,8 @@ private fun Controls(
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            if (ui.streaming) {
-                DownloadButton(ui)
-                LikeButton(player)
-            }
+            if (ui.streaming) DownloadButton(ui)
+            LikeButton(player)
         }
         if (ui.error.isNotEmpty()) PlaybackError(player, ui.error)
         Spacer(Modifier.height(8.dp))

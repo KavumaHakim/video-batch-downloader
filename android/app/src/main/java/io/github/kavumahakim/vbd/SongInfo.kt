@@ -11,6 +11,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Time-stamped lyrics when the song has them, else [plain] text. [source] is the
@@ -32,17 +33,22 @@ object SongInfo {
     private const val USER_AGENT = "VideoBatchDownloader-Android (github.com/kavumahakim)"
     // shortcut: in-memory caches that live as long as the process, fine for a few hundred songs.
     private val covers = ConcurrentHashMap<String, String>()
+    private val genres = ConcurrentHashMap<String, String>()
+    /** By song for the user's own, by song and length for those found. */
     private val lyrics = ConcurrentHashMap<String, Lyrics>()
     private val NONE = Lyrics(emptyList(), "")
     /** Where found lyrics are kept so they still show offline; set by [VbdApp]. */
     @Volatile var lyricsDir: File? = null
 
     /** A video frame from YouTube, not an album cover; YouTube Music's covers live elsewhere. */
-    fun isVideoFrame(url: String) = url.isEmpty() || "ytimg.com" in url
+    fun needsCover(url: String) = url.isEmpty() || "ytimg.com" in url || isPlaylistPicture(url)
+
+    /** Spotify's picture of a whole playlist: its album covers all have this in their address. */
+    fun isPlaylistPicture(url: String) = ("scdn.co/" in url || "spotifycdn.com/" in url) && "/ab67616d" !in url
 
     /** The album cover's URL at 1000 px, or null when no release matches closely. Blocking. */
     fun cover(artist: String, title: String, durationSec: Double?): String? {
-        val (a, t) = clean(artist, title)
+        val (a, t) = terms(artist, title)
         if (t.isEmpty()) return null
         val key = "$a|$t"
         covers[key]?.let { return it.ifEmpty { null } }
@@ -60,47 +66,89 @@ object SongInfo {
         return url.ifEmpty { null }
     }
 
-    /** Lyrics for the song, or null when LRCLIB has none. Blocking. */
+    /** The music genre of the closest match, such as "Afro-fusion", or null. Blocking. */
+    fun genre(artist: String, title: String): String? {
+        val (a, t) = terms(artist, title)
+        if (t.isEmpty()) return null
+        return genres.getOrPut("$a|$t") {
+            JSONObject(get("https://itunes.apple.com/search?media=music&entity=song&limit=1&term=${enc("$a $t".trim())}"))
+                .optJSONArray("results")?.optJSONObject(0)?.str("primaryGenreName").orEmpty()
+        }.ifEmpty { null }
+    }
+
+    /**
+     * Lyrics for the song, or null when LRCLIB has none. A song's video, album and live versions
+     * start at different moments, so times are only used from lyrics made for a recording as long
+     * as this one; otherwise, or while the length is unknown, the words come without times. Blocking.
+     */
     fun lyrics(artist: String, title: String, durationSec: Double?): Lyrics? {
         val (a, t) = clean(artist, title)
         if (t.isEmpty()) return null
         val key = "$a|$t"
-        lyrics[key]?.let { return it.takeIf { it !== NONE } }
-        saved(key)?.let { lyrics[key] = it; return it }
+        val versionKey = "$key|${durationSec?.roundToInt()}"
+        (lyrics[key] ?: lyrics[versionKey])?.let { return it.takeIf { it !== NONE } }
+        val kept = saved(key)
+        if (kept != null && (kept.str("own").isNotEmpty() || fits(kept.numOrNull("duration"), durationSec))) {
+            return toLyrics(kept.str("synced"), kept.str("plain"), kept.str("own")).also { lyrics[versionKey] = it }
+        }
+        // What is kept is for another version: its words still do when there is nothing better.
+        val words = kept?.let { toLyrics("", wordsOf(it.str("synced"), it.str("plain"))) }
         // An empty artist_name is refused by LRCLIB's exact lookup and narrows its search.
-        val q = "track_name=${enc(t)}" + if (a.isEmpty()) "" else "&artist_name=${enc(a)}"
+        val (singer, song) = terms(artist, title)
+        val q = "track_name=${enc(song)}" + if (singer.isEmpty()) "" else "&artist_name=${enc(singer)}"
         val found = runCatching {
-            // An exact match needs the length; without one, or on a miss, search instead.
             val exact = durationSec?.let {
-                runCatching { JSONObject(get("https://lrclib.net/api/get?$q&duration=${it.toLong()}")) }.getOrNull()
+                runCatching { JSONObject(get("https://lrclib.net/api/get?$q&duration=${it.roundToInt()}")) }.getOrNull()
             }
-            exact?.takeIf(::hasLyrics) ?: JSONArray(get("https://lrclib.net/api/search?$q")).objects()
-                .firstOrNull { hasLyrics(it) && (durationSec == null || abs(it.optDouble("duration", 0.0) - durationSec) <= 10) }
-        }.getOrElse { return null }
-        found?.let { save(key, it.str("syncedLyrics"), it.str("plainLyrics")) }
-        val result = found?.let { toLyrics(it.str("syncedLyrics"), it.str("plainLyrics")) } ?: NONE
-        lyrics[key] = result
-        return result.takeIf { it !== NONE }
+            if (exact != null && exact.str("syncedLyrics").isNotBlank() && fits(exact.numOrNull("duration"), durationSec)) exact
+            else closest(listOfNotNull(exact) + JSONArray(get("https://lrclib.net/api/search?$q")).objects(), singer, song, durationSec)
+                // The artist may be only the uploader, or spelt another way: look by all the words, and trust just this title.
+                ?: closest(JSONArray(get("https://lrclib.net/api/search?q=${enc("$singer $song".trim())}")).objects()
+                    .filter { sameName(it.str("trackName"), song) }, singer, song, durationSec)
+        }.getOrElse { return words }
+        if (found == null) return words ?: null.also { lyrics[versionKey] = NONE }
+        val length = found.numOrNull("duration")
+        val synced = if (fits(length, durationSec)) found.str("syncedLyrics") else ""
+        val plain = wordsOf(found.str("syncedLyrics"), found.str("plainLyrics"))
+        if (durationSec != null) {
+            save(key, synced, plain, duration = durationSec)
+            lyrics[versionKey] = toLyrics(synced, plain)
+        }
+        return toLyrics(synced, plain)
     }
+
+    /** The same recording, as far as its length tells: LRCLIB itself allows two seconds. */
+    private fun fits(length: Double?, wanted: Double?) = length != null && wanted != null && abs(length - wanted) <= 2.5
+
+    /** Timed lyrics for this length, the nearest first; else the nearest that has the words. */
+    internal fun closest(found: List<JSONObject>, artist: String, title: String, durationSec: Double?): JSONObject? {
+        fun off(o: JSONObject) = if (durationSec == null) 0.0 else abs(o.optDouble("duration", 0.0) - durationSec)
+        val all = found.filter(::hasLyrics)
+        return all.filter { it.str("syncedLyrics").isNotBlank() && fits(it.numOrNull("duration"), durationSec) }.minByOrNull(::off)
+            // Of another length, it has to be this song by name to be trusted for the words.
+            ?: all.filter { off(it) <= 10 || artist.isNotEmpty() && sameName(it.str("artistName"), artist) && sameName(it.str("trackName"), title) }
+                .minByOrNull(::off)
+    }
+
+    private fun wordsOf(synced: String, plain: String) = plain.ifBlank { parseLrc(synced).joinToString("\n") { it.second } }
 
     private fun lyricsFile(key: String): File? = lyricsDir?.let { dir ->
         val hash = MessageDigest.getInstance("SHA-1").digest(key.toByteArray()).joinToString("") { "%02x".format(it) }
         File(dir, "$hash.json")
     }
 
-    private fun saved(key: String): Lyrics? = runCatching {
-        val o = JSONObject(lyricsFile(key)!!.readText())
-        if (o.str("key") != key) null else toLyrics(o.str("synced"), o.str("plain"), o.str("own"))
-    }.getOrNull()
+    private fun saved(key: String): JSONObject? =
+        runCatching { JSONObject(lyricsFile(key)!!.readText()).takeIf { it.str("key") == key } }.getOrNull()
 
     private fun toLyrics(synced: String, plain: String, own: String = "") =
         Lyrics(parseLrc(synced), plain, own.ifEmpty { synced.ifEmpty { plain } })
 
-    private fun save(key: String, synced: String, plain: String, own: String = "") {
+    private fun save(key: String, synced: String, plain: String, own: String = "", duration: Double? = null) {
         runCatching {
             val file = lyricsFile(key) ?: return
             file.parentFile?.mkdirs()
-            file.writeText(JSONObject().put("key", key).put("synced", synced).put("plain", plain).put("own", own).toString())
+            file.writeText(JSONObject().put("key", key).put("synced", synced).put("plain", plain).put("own", own)
+                .put("duration", duration ?: JSONObject.NULL).toString())
         }
     }
 
@@ -112,7 +160,7 @@ object SongInfo {
         val (a, t) = clean(artist, title)
         if (t.isEmpty()) return
         val key = "$a|$t"
-        lyrics.remove(key)
+        lyrics.keys.removeIf { it == key || it.startsWith("$key|") }
         if (lines.all { it.words.isBlank() }) {
             lyricsFile(key)?.delete()
             return
@@ -123,6 +171,10 @@ object SongInfo {
         save(key, synced, plain, own)
         lyrics[key] = toLyrics(synced, plain, own)
     }
+
+    /** Every line moved by the same time, so that the one at [from] comes at [to]. */
+    fun shift(lines: List<Pair<Long, String>>, from: Long, to: Long): List<LyricLine> =
+        lines.map { (time, words) -> LyricLine((time + to - from).coerceAtLeast(0), words) }
 
     /** 62 500 → "[01:02.50]". */
     fun lrcStamp(ms: Long): String {
@@ -240,6 +292,27 @@ object SongInfo {
         return a to t
     }
 
+    /**
+     * [clean] for looking a song up, after undoing what it does not expect: Spotify's "A,\u00a0B",
+     * long dashes, wide brackets and an "Official Video" without brackets. Kept apart from [clean],
+     * whose result names the saved lyrics: changing that would lose the user's own.
+     */
+    internal fun terms(artist: String, title: String): Pair<String, String> {
+        fun plain(s: String) = s.replace(ODD_SPACE, " ").replace(LONG_DASH, " - ")
+            .replace('（', '(').replace('【', '[').replace('）', ')').replace('】', ']')
+        val bare = plain(title).substringBefore(" | ").replace(NOISE, "").replace(FOREIGN_NOISE, "").replace(LOOSE_NOISE, "")
+        return clean(plain(artist), bare)
+    }
+
+    private val ODD_SPACE = Regex("[\\u00a0\\u2000-\\u200b\\u202f\\u3000]")
+    private val LONG_DASH = Regex("\\s+[–—]\\s+")
+    private val FOREIGN_NOISE = Regex("\\s*[(\\[][^)\\]]*(oficial|officiel|\\bclip\\b)[^)\\]]*[)\\]]", RegexOption.IGNORE_CASE)
+    private val LOOSE_NOISE = Regex(
+        "[\\s\\-:,]+((official|oficial)\\s+((music|lyrics?|hd|4k)\\s+)*(video|audio|visuali[sz]er|clip)|(music|lyrics?)\\s+video|" +
+            "video\\s+oficial|clip\\s+officiel)(\\s+(hd|4k))*\\s*$",
+        RegexOption.IGNORE_CASE,
+    )
+
     /** "[01:02.50] line" → (62 500 ms, "line"); a line may carry several tags. Untimed lines are dropped. */
     fun parseLrc(text: String): List<Pair<Long, String>> = text.lines().flatMap { line ->
         val tags = generateSequence(LRC_TAG.matchAt(line, 0)) { LRC_TAG.matchAt(line, it.range.last + 1) }.toList()
@@ -247,7 +320,7 @@ object SongInfo {
         tags.map { (it.groupValues[1].toLong() * 60_000 + (it.groupValues[2].toDouble() * 1000).toLong()) to words }
     }.sortedBy { it.first }
 
-    private fun norm(s: String) = s.replace(Regex("\\s*[(\\[].*?[)\\]]"), "").lowercase().filter { it.isLetterOrDigit() }
+    internal fun norm(s: String) = s.replace(Regex("\\s*[(\\[].*?[)\\]]"), "").lowercase().filter { it.isLetterOrDigit() }
 
     /** One name is the other, or starts it ("Hello" vs "Hello (Remastered)" both reduce to "hello"). */
     private fun sameName(found: String, wanted: String): Boolean {

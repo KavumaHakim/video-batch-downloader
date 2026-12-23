@@ -42,6 +42,14 @@ object Ytdlp {
             "|Sign in to confirm|not a bot|temporarily blocked|try again later",
         RegexOption.IGNORE_CASE,
     )
+    /** YouTube is turning everything away for a moment, not this one video (as it does for one with an age limit). */
+    val TURNED_AWAY = Regex("not a bot|HTTP Error 429|Too Many Requests|rate limiting", RegexOption.IGNORE_CASE)
+    /** The connection failed, rather than the site refusing the video. */
+    val NETWORK_TROUBLE = Regex(
+        "timed out|Unable to resolve host|No address associated|getaddrinfo|name resolution" +
+            "|Network is unreachable|No route to host|Failed to connect|Connection (?:reset|refused|aborted)",
+        RegexOption.IGNORE_CASE,
+    )
     val SUBTITLE_TROUBLE = Regex("subtitle|caption|\\.srt|\\.vtt", RegexOption.IGNORE_CASE)
     private val ANSI = Regex("\u001B\\[[0-9;]*m")
 
@@ -57,12 +65,14 @@ object Ytdlp {
 
     /**
      * The yt-dlp -f value for a quality cap: H.264 video with AAC audio first,
-     * then H.264 with any audio. Only a site that has no H.264 at all falls
-     * through to its best stream, so the download still happens.
+     * then H.264 with any audio, then a ready-made MP4 of no stated codec
+     * (Instagram's, which are H.264). Only a site that has no H.264 at all
+     * falls through to its best stream, which Downloads then converts.
      */
     fun formatFor(quality: String): String {
         val cap = if (quality == "Best available") "" else "[height<=${quality.removeSuffix("p")}]"
-        return "bv*$cap$H264+ba[ext=m4a]/bv*$cap$H264+ba/b$cap$H264/bv*$cap+ba/b$cap/b"
+        val unnamed = "b$cap$H264[ext=mp4]".replace("<=", "<=?").replace("~=", "~=?")
+        return "bv*$cap$H264+ba[ext=m4a]/bv*$cap$H264+ba/b$cap$H264/$unnamed/bv*$cap+ba/b$cap/b"
     }
 
     /** The yt-dlp -f value for a song: a stream already in the wanted codec needs no slow conversion. */
@@ -84,6 +94,11 @@ object Ytdlp {
         val (list, video) = MIX.find(url)?.takeIf { isMix(url) }?.destructured ?: return url
         return "https://www.youtube.com/watch?v=$video&list=$list"
     }
+
+    private val MUSIC_LIST = Regex("[?&]list=((?:RDCLAK5uy_|OLAK5uy_)[\\w-]+)")
+
+    /** The ID of a list YouTube Music made itself: one of its own playlists, or an album. */
+    fun musicListId(url: String): String? = MUSIC_LIST.find(url)?.groupValues?.get(1)
 
     /** Every http(s) link in pasted or shared text, in order, without duplicates. */
     fun extractLinks(text: String): List<String> =

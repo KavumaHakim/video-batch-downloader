@@ -28,6 +28,14 @@ There is also an **Android version**: see [android/README.md](android/README.md)
 
 ---
 
+The **Guide** tab in the app has short step-by-step guides to everything below.
+
+The app looks for a new version when it starts and twice a day while it runs,
+also from the system tray. When one is out, it tells you and shows an
+**Update** button at the top of the window.
+
+---
+
 ## Downloading something
 
 1. Open the **Downloads** tab.
@@ -38,7 +46,8 @@ There is also an **Android version**: see [android/README.md](android/README.md)
 
 That is the whole thing. Files land in your output folder, which starts as
 `Video Batch Downloader` inside your Videos folder and can be changed in
-Settings.
+Settings. Each name ends with the video's id, as in `My song [dQw4w9WgXcQ].mp3`,
+so two videos with the same title are both kept.
 
 ### What you can paste
 
@@ -47,7 +56,7 @@ Settings.
 | A video link | That video. |
 | A playlist, channel or album link | Every video behind it, each queued separately. |
 | An Instagram post with several photos or clips | All of its items, as separate files. |
-| A Spotify track, album or playlist link | Each track, found on YouTube or SoundCloud. |
+| A Spotify track, album or playlist link | Each track, found on YouTube or SoundCloud. Spotify shares only the first 100 of a playlist. |
 | A `.txt` file of links | Everything in it — use **From a file**, or drop the file on the window. |
 
 Anything that is not a usable link stays in the list marked `Invalid` and is
@@ -67,7 +76,7 @@ you its state at a glance.
 | **Downloading** | In progress — the card shows size, speed and time left. |
 | **Waiting** | Holding off because the site is rate limiting. It will carry on by itself. |
 | **Completed** | Done. |
-| **Skipped** | The file was already in your output folder. |
+| **Skipped** | That video was already in your output folder, in the format you chose. |
 | **Failed** | Something went wrong — the reason is on the card. |
 
 **Things you can do to a card**
@@ -91,6 +100,11 @@ completed, taking it out of the links box too.
 **Retry failed** at the bottom re-runs everything that failed in one go, and
 tells you how many it will do. You do not have to wait for the batch to end —
 retried downloads simply join the ones already running.
+
+### Saving only a part
+
+Click a card and press **Only a part…**, then type where to start and end. The
+file gets the times in its name, such as `Title (1.30-2.15).mp4`. Needs FFmpeg.
 
 ### Adding links while downloads are running
 
@@ -119,8 +133,9 @@ The **Format** box at the bottom of the window decides what you end up with.
   - **VP9** or **AV1** ask for that codec specifically: smaller files, and
     higher resolutions than H.264.
 
-  The codec is a preference, so a site that does not offer it still
-  downloads in whatever it has. VP9 and AV1 need a graphics card that decodes
+  H.264 is what you always get: when a site has none, the video is converted
+  after it downloads, which needs FFmpeg. VP9 and AV1 are preferences, so a
+  site that does not offer them still downloads in whatever it has. VP9 and AV1 need a graphics card that decodes
   them; on a PC without one they play as a black screen, and the built-in
   player offers to convert them (see [The player](#the-player)).
 - **Audio: MP3, M4A, Opus, FLAC or WAV** — the soundtrack only. **Bitrate**
@@ -147,6 +162,17 @@ card.
 
 A link that cannot be opened as a playlist — a YouTube mix, a private list —
 quietly falls back to downloading the single video it points at.
+
+### Following channels and artists
+
+**Following** looks for new uploads from the YouTube channels, artists and
+playlists you choose. Type a name and press **Find**, or paste a link, then
+press **Follow**.
+
+- What is new is listed there, and the system tray shows a message when the
+  window is closed. The app looks every six hours while it is running.
+- Tick a channel to have its new uploads downloaded by themselves, with your
+  current **Format** setting.
 
 ### Posts with several photos or clips
 
@@ -202,8 +228,17 @@ opens any media file you start the app with, such as from **Open with**.
 - **Download** (⬇, shown while something streams) saves what's playing with
   your current **Format** setting, and starts downloading straight away. You
   can also right-click a streamed item in the queue and choose **Download**.
-- **Shuffle**, **−10 / +10** second skip buttons, and **playback speed**
-  (0.5× to 2×, at the same pitch) sit beside the play button.
+- **Shuffle** and **−10 / +10** second skip buttons sit beside the play button,
+  with **playback speed** (0.5× to 2×, at the same pitch) in the row below.
+- **Sound** changes the key by up to six semitones at the same speed, and has a
+  five-band equalizer with presets such as Bass boost. A change takes a few
+  seconds to be heard, needs FFmpeg, and works on anything up to an hour long.
+- **Sleep** stops playing after 15 to 90 minutes, or when the current item ends.
+- **Karaoke** turns the singing down and shows the lyrics in large text, a few
+  seconds after you press it. It needs FFmpeg, and works best on studio
+  recordings: backing singers and echo can stay, and a mono recording can't be
+  changed. **Singer** keeps a little of the voice as a guide. The next song in
+  the queue is prepared while this one plays.
 - **Radio:** right-click a YouTube item in the queue and choose **Start radio
   from this** to replace what follows it with similar songs. **Autoplay**
   (📻 beside UP NEXT) does the same when the queue runs out, so the music keeps
@@ -211,8 +246,8 @@ opens any media file you start the app with, such as from **Open with**.
 
 Keys: **Space** or **K** play/pause, **←/→** skip 5 seconds, **J/L** 10 seconds,
 **↑/↓** volume, **M** mute, **F** fullscreen, **Esc** leaves fullscreen,
-**N/P** next and previous, **Q** shows or hides the queue, **S** shuffle,
-**[ / ]** slower and faster.
+**N/P** next and previous, **Q** shows or hides the queue, **S** shuffle, **R** karaoke,
+**E** key and equalizer, **[ / ]** slower and faster.
 
 **Black screen with sound?** The player decodes H.264 on every PC, but VP9, AV1
 and HEVC only where the graphics card can, and many cannot. When that happens
@@ -293,7 +328,7 @@ History stays until you clear it, and `download.log` still records activity so
 problems can be looked into.
 
 Closing the window keeps the app running in the system tray so downloads carry
-on. Click the tray icon to bring it back, or right-click it and choose **Exit**
+on. Click the tray icon or start the app again to bring it back, or right-click the icon and choose **Exit**
 to quit properly. If a batch is still running, it will ask before closing.
 
 ---

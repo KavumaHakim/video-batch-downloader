@@ -1,5 +1,11 @@
 package io.github.kavumahakim.vbd
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -21,23 +27,28 @@ object Spotify {
         RegexOption.IGNORE_CASE,
     )
     private val NEXT_DATA = Regex("<script id=\"__NEXT_DATA__\"[^>]*>(.*?)</script>", RegexOption.DOT_MATCHES_ALL)
+    /** What the Spotify app's own Share button may give instead: a short link to the real one. */
+    private val SHORT_LINK = Regex("^https?://(?:spotify\\.link|spotify\\.app\\.link)/\\w+", RegexOption.IGNORE_CASE)
+    /** The embed page lists no more songs than this, however long the playlist. */
+    const val MAX_LISTED = 100
     // Generic client string: nothing here identifies the person running the app.
     private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
         "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 
     class SpotifyException(message: String) : Exception(message)
 
-    data class Track(val title: String, val artist: String, val artwork: String) {
+    data class Track(val title: String, val artist: String, val artwork: String, val durationSec: Double? = null, val uri: String = "") {
         val label: String get() = if (artist.isNotEmpty()) "$artist — $title" else title
         fun searchUrl(prefix: String): String =
             "${prefix}1:" + "$artist $title".replace(Regex("\\s+"), " ").trim()
     }
 
-    fun looksLike(url: String) = LINK.containsMatchIn(url.trim())
+    fun looksLike(url: String) = LINK.containsMatchIn(url.trim()) || SHORT_LINK.containsMatchIn(url.trim())
 
     /** (collection name, tracks) for a Spotify link. Blocking: call off the main thread. */
     fun tracks(url: String, limit: Int = 0): Pair<String, List<Track>> {
-        val match = LINK.find(url.trim()) ?: return "" to emptyList()
+        val match = LINK.find(expand(url.trim()))
+            ?: throw SpotifyException("That Spotify link holds nothing this app can read.")
         val kind = match.groupValues[1].lowercase()
         val id = match.groupValues[2]
         val html = try {
@@ -66,11 +77,50 @@ object Spotify {
         for (entry in entries) {
             val title = entry.str("title").ifEmpty { entry.str("name") }.trim()
             if (title.isEmpty()) continue
-            tracks += Track(title, artists(entry).trim(), cover)
+            tracks += Track(title, artists(entry).trim(), cover, entry.numOrNull("duration")?.div(1000), entry.str("uri"))
             if (limit > 0 && tracks.size >= limit) break
         }
         if (tracks.isEmpty()) throw SpotifyException("Spotify listed no tracks for that link.")
         return name to tracks
+    }
+
+    /** Each track's own album cover, "" where there is none: a playlist's page has only the playlist's picture. */
+    suspend fun covers(tracks: List<Track>): List<String> = coroutineScope {
+        val few = Semaphore(8)
+        tracks.map { t ->
+            async(Dispatchers.IO) {
+                few.withPermit {
+                    runCatching {
+                        JSONObject(fetch("https://open.spotify.com/oembed?url=${t.uri}")).str("thumbnail_url")
+                            .replace("ab67616d00001e02", "ab67616d0000b273")     // 640 px instead of 300
+                    }.getOrDefault("")
+                }
+            }
+        }.awaitAll()
+    }
+
+    /** Where a short link leads. Only the address is read: nothing on the way is opened. */
+    private fun expand(url: String): String {
+        var at = url
+        repeat(5) {
+            if (!SHORT_LINK.containsMatchIn(at)) return at
+            try {
+                val conn = URL(at).openConnection() as HttpURLConnection
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 15_000
+                conn.readTimeout = 15_000
+                // A phone's browser is sent to the Spotify app instead of the web page.
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0")
+                try {
+                    at = conn.getHeaderField("Location") ?: return at
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (e: IOException) {
+                throw SpotifyException("Could not reach Spotify: ${e.message}")
+            }
+        }
+        return at
     }
 
     private fun fetch(url: String): String {

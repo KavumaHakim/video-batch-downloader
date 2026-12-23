@@ -251,7 +251,7 @@ def download(
 
     title = str(yt.title or yt.video_id)
     on_title(title, str(getattr(yt, "thumbnail_url", "") or ""))
-    name = safe_filename(title)
+    name = f"{safe_filename(title)} [{yt.video_id}]"
     target_dir.mkdir(parents=True, exist_ok=True)
     stop = cancel.is_set
 
@@ -275,6 +275,9 @@ def download(
                       (audio_format == "opus" and _codec(audio) == "opus")
             codec_args = ["-c:a", "copy"] if copy_ok else AUDIO_ARGS[audio_format](audio_quality)
             _ffmpeg(ffmpeg, ["-i", part, "-vn", *codec_args, str(final)], cancel)
+        except BaseException:
+            _remove(str(final))     # a half-written song would count as already downloaded
+            raise
         finally:
             _remove(part)
         return "completed", final

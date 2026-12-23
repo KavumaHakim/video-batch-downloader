@@ -30,7 +30,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
@@ -48,6 +47,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -68,7 +68,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOff
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AssistChip
@@ -81,6 +87,7 @@ import io.github.kavumahakim.vbd.SettingsStore
 import io.github.kavumahakim.vbd.Song
 import io.github.kavumahakim.vbd.PlaylistImport
 import io.github.kavumahakim.vbd.Downloads
+import io.github.kavumahakim.vbd.Imports
 import io.github.kavumahakim.vbd.JobStatus
 import io.github.kavumahakim.vbd.Library
 import io.github.kavumahakim.vbd.LibraryItem
@@ -98,13 +105,16 @@ fun LibraryScreen(
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var section by rememberSaveable { mutableIntStateOf(0) } // 0 playlists, 1 downloaded files
+    var section by rememberSaveable { mutableIntStateOf(0) } // 0 playlists, 1 files on the phone
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val jobs by Downloads.jobs.collectAsState()
     var items by remember { mutableStateOf<List<LibraryItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var filter by rememberSaveable { mutableIntStateOf(0) } // 0 all, 1 video, 2 audio
+    var deleting by remember { mutableStateOf<LibraryItem?>(null) }     // while Android itself asks
+    var search by rememberSaveable { mutableStateOf("") }
+    var sort by rememberSaveable { mutableIntStateOf(0) } // an index into SORTS
     var toDelete by remember { mutableStateOf<LibraryItem?>(null) }
     val finishedCount = jobs.count { it.status == JobStatus.Done }
 
@@ -121,21 +131,32 @@ fun LibraryScreen(
             snackbar.showSnackbar(text)
         }
     }
-    LaunchedEffect(finishedCount) { reload() }
+    val importing by Imports.busy.collectAsState()
+    val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) {
+        if (it != null) Imports.startFolder(context, it)
+    }
+    val pickFiles = rememberLauncherForActivityResult(PickLocalFiles) { Imports.start(context, it) }
+    val importedVersion by Imports.version.collectAsState()
+    LaunchedEffect(finishedCount, importedVersion) { reload() }
     LifecycleResumeEffect(Unit) {
         reload()
+        Imports.refresh(context)
         onPauseOrDispose { }
     }
     // Android asks the user itself before deleting a file an earlier install saved.
     val confirmDelete = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
-        if (it.resultCode == Activity.RESULT_OK) { say("Deleted."); reload() }
+        if (it.resultCode == Activity.RESULT_OK) {
+            deleting?.let { item -> MusicStore.forget(setOf(item.uri.toString())) }
+            say("Deleted.")
+            reload()
+        }
     }
 
     val shown = when (filter) {
         1 -> items.filterNot { it.audio }
         2 -> items.filter { it.audio }
         else -> items
-    }
+    }.filter { search.isBlank() || it.matches(search) }.let { list -> SORTS[sort].second?.let(list::sortedWith) ?: list }
     fun play(start: Int) {
         PlayerConnection.play(context, shown.map { it.toPlayItem() }, start)
         onPlaying()
@@ -161,7 +182,7 @@ fun LibraryScreen(
     ) { inner ->
         Column(Modifier.fillMaxSize().padding(top = inner.calculateTopPadding())) {
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                listOf("Playlists", "Downloaded").forEachIndexed { i, label ->
+                listOf("Playlists", "On this phone").forEachIndexed { i, label ->
                     SegmentedButton(
                         selected = section == i,
                         onClick = { section = i },
@@ -173,10 +194,57 @@ fun LibraryScreen(
                 PlaylistsSection(onOpenPlaylist)
                 return@Column
             }
+            OutlinedTextField(
+                value = search,
+                onValueChange = { search = it },
+                placeholder = { Text("Search your files") },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (search.isNotEmpty()) IconButton(onClick = { search = "" }) { Icon(Icons.Rounded.Close, contentDescription = "Clear") }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            )
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                item(key = "import") {
+                    var choosing by remember { mutableStateOf(false) }
+                    fun pick(open: () -> Unit) {
+                        choosing = false
+                        try {
+                            open()
+                        } catch (_: ActivityNotFoundException) {
+                            say("This phone has no app for choosing files.")
+                        }
+                    }
+                    DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {
+                        DropdownMenuItem(text = { Text("Songs or videos") }, leadingIcon = { Icon(Icons.Rounded.MusicNote, null) },
+                            onClick = { pick { pickFiles.launch(arrayOf("audio/*", "video/*", "application/ogg")) } })
+                        DropdownMenuItem(text = { Text("A whole folder") }, leadingIcon = { Icon(Icons.Rounded.Folder, null) },
+                            onClick = { pick { pickFolder.launch(null) } })
+                    }
+                    AssistChip(
+                        onClick = { choosing = true },
+                        label = { Text(if (importing) "Importing…" else "Import") },
+                        enabled = !importing,
+                        leadingIcon = { Icon(Icons.Rounded.Add, null, Modifier.size(AssistChipDefaults.IconSize)) },
+                    )
+                }
+                item(key = "sort") {
+                    var choosing by remember { mutableStateOf(false) }
+                    AssistChip(
+                        onClick = { choosing = true }, label = { Text(SORTS[sort].first) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Sort, "Sort by", Modifier.size(AssistChipDefaults.IconSize)) },
+                    )
+                    DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {
+                        SORTS.forEachIndexed { i, (label, _) ->
+                            DropdownMenuItem(text = { Text(label) }, onClick = { sort = i; choosing = false })
+                        }
+                    }
+                }
                 val counts = listOf(items.size, items.count { !it.audio }, items.count { it.audio })
                 items(listOf("All", "Videos", "Music").withIndex().toList()) { (i, label) ->
                     FilterChip(
@@ -194,8 +262,8 @@ fun LibraryScreen(
                 if (!loading && shown.isEmpty()) {
                     EmptyState(
                         Icons.Rounded.VideoLibrary,
-                        if (items.isEmpty()) "No downloads yet" else "Nothing here",
-                        "Everything this app saves to ${MediaSaver.LOCATION} shows up here, ready to play.",
+                        if (items.isEmpty()) "Nothing here yet" else "Nothing here",
+                        if (items.isNotEmpty()) "Try another search or filter." else "Everything this app saves to ${MediaSaver.LOCATION} shows up here, ready to play. Tap Import to add songs and videos already on your phone.",
                     )
                 } else {
                     LazyColumn(
@@ -209,6 +277,13 @@ fun LibraryScreen(
                                 onOpenWith = { if (!openWith(context, item)) say("No other app can open this file.") },
                                 onShare = { share(context, item) },
                                 onDelete = { toDelete = item },
+                                onRemoveFolder = {
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) { Imports.removeFolder(context, item) }
+                                        say("Folder removed. The files stay on your phone.")
+                                    }
+                                },
+                                say = ::say,
                                 modifier = Modifier.animateItem(),
                             )
                         }
@@ -222,8 +297,11 @@ fun LibraryScreen(
         AlertDialog(
             onDismissRequest = { toDelete = null },
             icon = { Icon(Icons.Rounded.Delete, contentDescription = null) },
-            title = { Text("Delete this file?") },
-            text = { Text("“${item.title}” will be removed from your phone. This can't be undone.") },
+            title = { Text(if (item.imported) "Remove from library?" else "Delete this file?") },
+            text = {
+                Text(if (item.imported) "“${item.title}” will leave the library and your playlists. The file stays on your phone."
+                    else "“${item.title}” will be removed from your phone. This can't be undone.")
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -232,10 +310,11 @@ fun LibraryScreen(
                             try {
                                 val request = withContext(Dispatchers.IO) { Library.delete(context, item) }
                                 if (request != null) {
+                                    deleting = item
                                     confirmDelete.launch(IntentSenderRequest.Builder(request).build())
                                 } else {
                                     items = items.filterNot { it.uri == item.uri }
-                                    say("Deleted.")
+                                    say(if (item.imported) "Removed." else "Deleted.")
                                 }
                             } catch (e: Exception) {
                                 say("Could not delete: ${e.message}")
@@ -243,7 +322,7 @@ fun LibraryScreen(
                         }
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                ) { Text("Delete") }
+                ) { Text(if (item.imported) "Remove" else "Delete") }
             },
             dismissButton = { TextButton(onClick = { toDelete = null }) { Text("Cancel") } },
         )
@@ -258,15 +337,17 @@ private fun LibraryRow(
     onOpenWith: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit,
+    onRemoveFolder: () -> Unit,
+    say: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    var menu by remember { mutableStateOf(false) }
+    val menu = remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(20.dp)
     Card(
         shape = shape,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-        modifier = modifier.fillMaxWidth().clip(shape).combinedClickable(onClick = onPlay, onLongClick = { menu = true }),
+        modifier = modifier.fillMaxWidth().clip(shape).combinedClickable(onClick = onPlay, onLongClick = { menu.value = true }),
     ) {
         Row(Modifier.padding(start = 10.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             val thumb = if (item.audio) Modifier.size(64.dp) else Modifier.size(width = 112.dp, height = 63.dp)
@@ -275,37 +356,53 @@ private fun LibraryRow(
             Column(Modifier.weight(1f)) {
                 Text(item.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 val meta = listOf(
-                    item.folder,
+                    item.artist.ifEmpty { item.folder },
                     item.name.substringAfterLast('.', "").uppercase(),
                     Formatter.formatShortFileSize(context, item.size),
                 ).filter { it.isNotEmpty() }.joinToString(" · ")
                 Text(meta, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
             }
-            Box {
-                IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, contentDescription = "More") }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            SongMenuButton(item.toSong(), say, menu) { close ->
+                DropdownMenuItem(
+                    text = { Text("Open with…") }, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.OpenInNew, null) },
+                    onClick = { close(); onOpenWith() },
+                )
+                DropdownMenuItem(
+                    text = { Text("Share") }, leadingIcon = { Icon(Icons.Rounded.Share, null) },
+                    onClick = { close(); onShare() },
+                )
+                DropdownMenuItem(
+                    text = { Text(if (item.imported) "Remove from library" else "Delete") },
+                    leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                    onClick = { close(); onDelete() },
+                )
+                if (item.imported && Imports.treeOf(item.uri) != null) {
                     DropdownMenuItem(
-                        text = { Text("Play") }, leadingIcon = { Icon(Icons.Rounded.PlayArrow, null) },
-                        onClick = { menu = false; onPlay() },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Open with…") }, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.OpenInNew, null) },
-                        onClick = { menu = false; onOpenWith() },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Share") }, leadingIcon = { Icon(Icons.Rounded.Share, null) },
-                        onClick = { menu = false; onShare() },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Delete") },
-                        leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = MaterialTheme.colorScheme.error) },
-                        onClick = { menu = false; onDelete() },
+                        text = { Text("Remove imported folder") },
+                        leadingIcon = { Icon(Icons.Rounded.FolderOff, null, tint = MaterialTheme.colorScheme.error) },
+                        onClick = { close(); onRemoveFolder() },
                     )
                 }
             }
         }
     }
+}
+
+/** How the files can be ordered; the first is how [Library.load] gives them. */
+private val SORTS: List<Pair<String, Comparator<LibraryItem>?>> = listOf(
+    "Newest" to null,
+    "Title" to compareBy(String.CASE_INSENSITIVE_ORDER) { it.title },
+    // Files with no artist go last.
+    "Artist" to compareBy<LibraryItem> { it.artist.isEmpty() }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.artist }
+        .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title },
+    "Largest" to compareByDescending { it.size },
+)
+
+/** Files kept online are left out: reading their tags would download each one. */
+private object PickLocalFiles : ActivityResultContracts.OpenMultipleDocuments() {
+    override fun createIntent(context: Context, input: Array<String>): Intent =
+        super.createIntent(context, input).putExtra(Intent.EXTRA_LOCAL_ONLY, true)
 }
 
 private fun openWith(context: Context, item: LibraryItem): Boolean {

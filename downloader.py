@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import logging
 import os
@@ -9,7 +10,7 @@ import re
 import subprocess
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Queue
@@ -19,6 +20,8 @@ from urllib.request import Request, urlopen
 import aria2_setup
 import fallback
 import song_info
+import transcode
+from media_files import VIDEO_EXTS
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -99,6 +102,27 @@ if yt_dlp is not None:
     except Exception:
         pass
 
+# Set by the thread downloading a clip: FFmpeg fetches it, and yt-dlp waits for that in silence.
+_clip_cancel = threading.local()
+if yt_dlp is not None:
+    try:
+        _external = importlib.import_module(f"{yt_dlp.__name__}.downloader.external")
+
+        class _StoppablePopen(_external.Popen):  # type: ignore[name-defined, misc]
+            def wait(self, timeout: Optional[float] = None) -> int:
+                cancel = getattr(_clip_cancel, "event", None)
+                while cancel is not None and timeout is None:
+                    try:
+                        return super().wait(timeout=0.3)
+                    except subprocess.TimeoutExpired:
+                        if cancel.is_set():
+                            self.kill()
+                return super().wait(timeout)
+
+        _external.Popen = _StoppablePopen
+    except Exception:
+        pass
+
 
 @dataclass
 class DownloadJob:
@@ -119,6 +143,8 @@ class DownloadJob:
     playlist_index: int = 0
     media_count: int = 0        # >1 for a post holding several photos or clips
     thumbnail: str = ""         # artwork URL, when the source offered one
+    converting: bool = False    # downloaded, and being turned into H.264
+    clip: Optional[tuple[int, int]] = None      # save only from this second to that one
     all_clients: bool = False   # the quick YouTube lookup failed: let yt-dlp try them all
 
 
@@ -208,11 +234,15 @@ class DownloadConfig:
     playlist_folders: bool = True  # save each playlist into its own subfolder
     request_pause: float = 0.75  # seconds between requests; 0 asks as fast as it can
     rate_limit_retries: int = 2  # goes at a throttled download before giving up
-    video_codec: str = DEFAULT_VIDEO_CODEC  # a VIDEO_CODEC_FILTERS key: preferred, not required
+    video_codec: str = DEFAULT_VIDEO_CODEC  # a VIDEO_CODEC_FILTERS key; only h264 is certain, by converting
 
     @property
     def audio_only(self) -> bool:
         return bool(self.audio_format)
+
+    @property
+    def wants_h264(self) -> bool:
+        return not self.audio_only and self.video_codec == "h264"
 
     @property
     def wants_subtitles(self) -> bool:
@@ -238,6 +268,26 @@ class PlaylistEntry:
     playlist_url: str = ""
     playlist_index: int = 0
     thumbnail: str = ""
+    watchable: bool = True      # False for a stream that has not finished, or a members-only video
+
+
+def clip_seconds(text: str) -> Optional[int]:
+    """"90", "1:30" or "1:02:03" in seconds; None when it is not a time."""
+    if not re.fullmatch(r"\d{1,5}(:[0-5]?\d){0,2}", text.strip(), re.ASCII):
+        return None
+    total = 0
+    for part in text.strip().split(":"):
+        total = total * 60 + int(part)
+    return total
+
+
+def clip_time(seconds: int) -> str:
+    hours, rest = divmod(seconds, 3600)
+    return f"{hours}:{rest // 60:02}:{rest % 60:02}" if hours else f"{rest // 60}:{rest % 60:02}"
+
+
+def clip_label(clip: tuple[int, int]) -> str:
+    return "–".join(clip_time(second) for second in clip)
 
 
 def looks_like_playlist(url: str) -> bool:
@@ -324,6 +374,8 @@ def expand_playlist(
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=False)
+        if info is None:            # ignoreerrors swallows a page that cannot be read at all
+            raise RuntimeError("That link could not be read. It may be private, or you may be offline.")
     except Exception as exc:
         if not (fallback.available() and fallback.is_youtube_playlist(url)):
             raise
@@ -356,6 +408,9 @@ def expand_playlist(
             playlist_url=playlist_url,
             playlist_index=int(entry.get("playlist_index") or position),
             thumbnail=best_thumbnail(entry),
+            watchable=entry.get("live_status") not in {"is_upcoming", "is_live"}
+            and entry.get("availability") not in {"subscriber_only", "premium_only", "needs_auth", "private"}
+            and entry.get("title") not in {"[Private video]", "[Deleted video]"},
         ))
         if limit > 0 and len(entries) >= limit:
             break
@@ -376,6 +431,7 @@ class DownloadManager:
         self._idle = threading.Condition(self._lock)
         self._pending = 0
         self._active = False
+        self._futures: dict[int, Future[None]] = {}    # job id -> its place in the running batch
         # Being throttled is a fact about this connection, not about one video,
         # so the pause it earns applies to every worker.
         self._cooldown_lock = threading.Lock()
@@ -413,6 +469,7 @@ class DownloadManager:
         with self._lock:
             self._active = True
             self._pending = 0
+            self._futures.clear()
             self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="yt-dlp")
         self.submit(jobs, config)
         threading.Thread(target=self._wait_for_batch, daemon=True).start()
@@ -432,7 +489,17 @@ class DownloadManager:
             # outstanding work in the gap and call the batch finished.
             self._pending += len(jobs)
             for job in jobs:
-                self._executor.submit(self._run_job, job, config)
+                self._futures[job.job_id] = self._executor.submit(self._run_job, job, config)
+        return True
+
+    def withdraw(self, job_id: int) -> bool:
+        """Take a job out of the running batch. False when a worker already has it."""
+        with self._lock:
+            future = self._futures.get(job_id)
+            if future is None or not future.cancel():
+                return False
+            self._pending -= 1
+            self._idle.notify_all()
         return True
 
     def _run_job(self, job: DownloadJob, config: DownloadConfig) -> None:
@@ -536,7 +603,7 @@ class DownloadManager:
         batch was cancelled, or the error to report (yt-dlp's, with the
         backup's appended).
         """
-        if not fallback.available() or not fallback.handles(job.url) or self.cancel_event.is_set():
+        if job.clip or not fallback.available() or not fallback.handles(job.url) or self.cancel_event.is_set():
             return ytdlp_error
         self.logger.warning("yt-dlp failed on %s, trying %s: %s", job.url, fallback.NAME, ytdlp_error)
         self._status(job, "Downloading")
@@ -572,6 +639,11 @@ class DownloadManager:
             self.logger.error("%s also failed on %s: %s", fallback.NAME, job.url, exc)
             return f"{ytdlp_error}  (backup downloader: {clean_error(exc) or exc.__class__.__name__})"
         job.output_path = str(path)
+        if outcome != "skipped" and config.wants_h264:
+            try:
+                job.output_path = self._to_h264(job, config, job.output_path, None)
+            except RuntimeError:        # cancelled
+                return None
         if outcome == "skipped":
             self._status(job, "Skipped")
             self.logger.info("Skipped existing file: %s", job.url)
@@ -633,7 +705,12 @@ class DownloadManager:
         target_dir = self._job_dir(job, config)
         target_dir.mkdir(parents=True, exist_ok=True)
         options = self._options(job, config, target_dir, with_subtitles, state)
+        _clip_cancel.event = self.cancel_event if job.clip else None
         with yt_dlp.YoutubeDL(options) as ydl:
+            if config.wants_h264:
+                ydl.add_post_processor(self._h264_step(job, config))
+            if config.audio_only:
+                ydl.add_post_processor(self._spare_saved_step(config), when="before_dl")
             info = ydl.extract_info(job.url, download=False)
             head = self._first_entries(info)
             # A search target resolves to one hit, which is the video itself.
@@ -646,10 +723,10 @@ class DownloadManager:
                             "thumbnail": job.thumbnail})
             if len(head) > 1:
                 self._prepare_multi(job, ydl, config, info, head, target_dir)
-            elif item and item.get("extractor_key") == "Instagram":
-                # Instagram titles every reel "Video by <account>", so only the id
-                # tells two videos from one account apart.
-                ydl.params["outtmpl"]["default"] = str(target_dir / "%(title)s [%(id)s].%(ext)s")
+            elif item and item.get("extractor_key") == "Generic":
+                # The id of a bare file link is only its file name, and many are called master.m3u8.
+                tag = hashlib.sha1(job.url.encode("utf-8")).hexdigest()[:8]
+                ydl.params["outtmpl"]["default"] = str(target_dir / f"%(title)s [{tag}]{self._clip_suffix(job)}.%(ext)s")
             if len(head) <= 1 and config.skip_existing and self._existing_output(ydl, item, config, target_dir):
                 job.output_path = str(self._prepared_path(ydl, item, target_dir, config.target_ext))
                 return "skipped"
@@ -682,6 +759,64 @@ class DownloadManager:
             if len(head) <= 1 and config.audio_only and item:
                 self._embed_cover(config, ydl, item, target_dir)
         return "completed"
+
+    @staticmethod
+    def _spare_saved_step(config: DownloadConfig) -> Any:
+        """Keeps a video that is already saved when its sound is wanted too.
+
+        yt-dlp makes the song from that file instead of downloading it again, then deletes it.
+        """
+        class SpareSaved(yt_dlp.postprocessor.PostProcessor):
+            def run(self, info: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+                source = Path(self._downloader.prepare_filename(info))
+                self._downloader.params["keepvideo"] = source.is_file() and source.suffix != f".{config.target_ext}"
+                return [], info
+
+        return SpareSaved()
+
+    def _h264_step(self, job: DownloadJob, config: DownloadConfig) -> Any:
+        """The last yt-dlp step for each file, so every clip of a post is covered."""
+        manager = self
+
+        class ToH264(yt_dlp.postprocessor.PostProcessor):
+            def run(self, info: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+                info["filepath"] = manager._to_h264(job, config, info["filepath"], info.get("duration"))
+                return [], info
+
+        return ToH264()
+
+    def _to_h264(self, job: DownloadJob, config: DownloadConfig, path: str, duration: Any) -> str:
+        """Convert a video the site only had in another codec. Returns where it is now.
+
+        Any failure keeps the video as it came, which beats having none.
+        """
+        ffmpeg = find_ffmpeg(config.ffmpeg_path)
+        source = Path(path)
+        if not ffmpeg or source.suffix.lower() not in VIDEO_EXTS:
+            return path
+        codec = transcode.video_codec(ffmpeg, path)
+        if codec in ("", "h264"):
+            return path
+        self.logger.info("Converting %s to H.264: %s", codec, source)
+
+        def on_progress(part: float) -> None:
+            job.progress = part
+            self._emit({"type": "progress", "job_id": job.job_id, "downloaded": job.downloaded_bytes,
+                        "total": job.total_bytes, "speed": None, "eta": None, "progress": part})
+
+        job.converting = True
+        try:
+            on_progress(0.0)
+            return str(transcode.convert(ffmpeg, source, float(duration or 0), on_progress, self.cancel_event.is_set))
+        except transcode.Cancelled:
+            # Left behind, it would count as already downloaded next time.
+            source.unlink(missing_ok=True)
+            raise RuntimeError("Download cancelled by user") from None
+        except (OSError, RuntimeError) as exc:
+            self.logger.error("Could not convert %s to H.264: %s", source, exc)
+            return path
+        finally:
+            job.converting = False
 
     def _embed_cover(self, config: DownloadConfig, ydl: Any, item: dict[str, Any], target_dir: Path) -> None:
         """Put the album cover (else the video still, squared) into a downloaded song.
@@ -772,6 +907,10 @@ class DownloadManager:
             ydl.params["overwrites"] = None
 
     @staticmethod
+    def _clip_suffix(job: DownloadJob) -> str:
+        return f" ({clip_label(job.clip)})".replace(":", ".").replace("–", "-") if job.clip else ""
+
+    @staticmethod
     def _job_dir(job: DownloadJob, config: DownloadConfig) -> Path:
         if config.playlist_folders and job.playlist_title:
             return config.output_dir / safe_folder_name(job.playlist_title)
@@ -811,7 +950,8 @@ class DownloadManager:
         state: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         options: dict[str, Any] = {
-            "outtmpl": str(target_dir / "%(title)s.%(ext)s"),
+            # The id keeps two videos with one title apart.
+            "outtmpl": str(target_dir / f"%(title)s [%(id)s]{self._clip_suffix(job)}.%(ext)s"),
             "windowsfilenames": True,
             "restrictfilenames": False,
             "noplaylist": True,
@@ -847,7 +987,12 @@ class DownloadManager:
             options["ffmpeg_location"] = str(Path(resolved).parent)
         elif config.ffmpeg_path:
             options["ffmpeg_location"] = config.ffmpeg_path
-        aria2 = aria2_setup.find_aria2c() if ARIA2_WATCHED else None
+        if job.clip:
+            start, end = job.clip
+            options["download_ranges"] = lambda _info, _ydl: [{"start_time": start, "end_time": end}]
+            options["force_keyframes_at_cuts"] = True       # cut at the second asked for, not the nearest keyframe
+        # A clip is cut by FFmpeg while it downloads, which aria2 cannot do.
+        aria2 = aria2_setup.find_aria2c() if ARIA2_WATCHED and not job.clip else None
         if aria2:
             # yt-dlp asks aria2 for 16 connections per file; without it, its own one.
             options["external_downloader"] = {"default": aria2}
@@ -907,10 +1052,10 @@ class DownloadManager:
     def _format_for(quality: str, codec: str = DEFAULT_VIDEO_CODEC) -> str:
         """The yt-dlp format for the Quality and Video codec settings.
 
-        The codec is a preference: the best stream in that codec within the
-        quality cap comes first, and anything else is the fallback, so a site
-        that does not offer it still downloads. With H.264, YouTube tops out
-        at 1080p even when the cap is higher; "any" takes whatever is best.
+        The best stream in that codec within the quality cap comes first, and
+        anything else is the fallback, so a site that does not offer it still
+        downloads; for H.264, _to_h264 then converts it. With H.264, YouTube
+        tops out at 1080p even when the cap is higher; "any" takes the best.
         """
         cap = "" if quality == "Best available" else f"[height<={int(quality.rstrip('p'))}]"
         fallback = f"bv*{cap}+ba/b{cap}/b"
@@ -919,7 +1064,9 @@ class DownloadManager:
             return fallback
         # H.264 sits best beside AAC, the soundtrack every MP4 player expects.
         with_aac = f"bv*{cap}{wanted}+ba[ext=m4a]/" if codec == "h264" else ""
-        return f"{with_aac}bv*{cap}{wanted}+ba/b{cap}{wanted}/{fallback}"
+        # Instagram names no codec for its ready-made MP4s, which are H.264, only for its VP9 streams.
+        unnamed = f"b{cap}{wanted}[ext=mp4]/".replace("<=", "<=?").replace("~=", "~=?") if codec == "h264" else ""
+        return f"{with_aac}bv*{cap}{wanted}+ba/b{cap}{wanted}/{unnamed}{fallback}"
 
     def _progress_hook(
         self, job: DownloadJob, state: Optional[dict[str, Any]] = None
@@ -972,7 +1119,9 @@ class DownloadManager:
         if not info:
             return False
         prepared = self._prepared_path(ydl, info, target_dir)
-        candidates = {prepared, prepared.with_suffix(f".{config.target_ext}")}
+        candidates = {prepared.with_suffix(f".{config.target_ext}")}
+        if not config.audio_only:       # a saved video is not the song asked for
+            candidates.add(prepared)
         return any(path.is_file() and path.stat().st_size > 0 for path in candidates)
 
     def _status(self, job: DownloadJob, status: str, error: str = "") -> None:

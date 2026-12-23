@@ -61,6 +61,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.graphics.vector.ImageVector
 import io.github.kavumahakim.vbd.ui.DownloadScreen
+import io.github.kavumahakim.vbd.ui.FollowingScreen
+import io.github.kavumahakim.vbd.ui.GuideLink
+import io.github.kavumahakim.vbd.ui.GuideScreen
 import io.github.kavumahakim.vbd.ui.HomeScreen
 import io.github.kavumahakim.vbd.ui.PlaylistScreen
 import io.github.kavumahakim.vbd.ui.LibraryScreen
@@ -79,6 +82,8 @@ class MainActivity : ComponentActivity() {
     private val shared = MutableStateFlow<String?>(null)
     /** Set when the media notification is tapped: show the player. */
     private val openPlayer = MutableStateFlow(false)
+    /** Set when the notification about new uploads is tapped. */
+    private val openFollowing = MutableStateFlow(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -86,7 +91,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) handle(intent)
         setContent {
             VbdTheme {
-                AppRoot(shared, openPlayer)
+                AppRoot(shared, openPlayer, openFollowing)
             }
         }
     }
@@ -94,6 +99,8 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         PlayerConnection.connect(this)
+        AppUpdate.checkOnOpen(this)
+        Follows.checkOnOpen()
     }
 
     override fun onStop() {
@@ -112,6 +119,8 @@ class MainActivity : ComponentActivity() {
             intent.getStringExtra(Intent.EXTRA_TEXT)?.let { shared.value = it }
         }
         if (intent?.getBooleanExtra(EXTRA_OPEN_PLAYER, false) == true) openPlayer.value = true
+        if (intent?.getBooleanExtra(Follows.EXTRA_SHOW, false) == true) openFollowing.value = true
+        if (intent?.getBooleanExtra(AppUpdate.EXTRA_SHOW_UPDATE, false) == true) AppUpdate.check(this, manual = true)
     }
 }
 
@@ -155,14 +164,19 @@ private fun AnimatedContentTransitionScope<Screen>.screenTransition(style: Strin
         .apply { targetContentZIndex = if (forward) 1f else 0f }
 }
 
-/** A page shown over a tab: Settings, or one playlist. */
+/** A page shown over a tab: Settings, the guides, what is followed, or one playlist. */
 private const val PAGE_SETTINGS = "settings"
+private const val PAGE_GUIDE = "guide"
+private const val PAGE_FOLLOWING = "following"
 private const val PAGE_PLAYLIST = "playlist:"
 
 @Composable
-private fun AppRoot(shared: MutableStateFlow<String?>, openPlayer: MutableStateFlow<Boolean>) {
+private fun AppRoot(
+    shared: MutableStateFlow<String?>, openPlayer: MutableStateFlow<Boolean>, openFollowing: MutableStateFlow<Boolean>,
+) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var page by rememberSaveable { mutableStateOf<String?>(null) }
+    var guideFrom by rememberSaveable { mutableStateOf<String?>(null) }   // the page Back returns to from the guides
     var playerOpen by rememberSaveable { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val player by PlayerConnection.controller.collectAsState()
@@ -178,7 +192,8 @@ private fun AppRoot(shared: MutableStateFlow<String?>, openPlayer: MutableStateF
         }
     }
     // Back closes a page first, then goes to Home, and only leaves the app from there.
-    BackHandler(enabled = page == PAGE_SETTINGS && !playerOpen) { page = null }
+    BackHandler(enabled = (page == PAGE_SETTINGS || page == PAGE_FOLLOWING) && !playerOpen) { page = null }
+    BackHandler(enabled = page == PAGE_GUIDE && !playerOpen) { page = guideFrom }
     BackHandler(enabled = page == null && tab != Tab.Home.ordinal && !playerOpen) { tab = Tab.Home.ordinal }
     LaunchedEffect(Unit) {
         shared.collect { if (it != null) { tab = Tab.Downloads.ordinal; page = null; playerOpen = false } }
@@ -186,10 +201,14 @@ private fun AppRoot(shared: MutableStateFlow<String?>, openPlayer: MutableStateF
     LaunchedEffect(Unit) {
         openPlayer.collect { if (it) { playerOpen = true; openPlayer.value = false } }
     }
+    LaunchedEffect(Unit) {
+        openFollowing.collect { if (it) { page = PAGE_FOLLOWING; playerOpen = false; openFollowing.value = false } }
+    }
     LaunchedEffect(ui.hasMedia) { if (!ui.hasMedia && player != null) playerOpen = false }
 
     UpdateDialog()
-    WelcomeDialog(onDownload = { tab = Tab.Downloads.ordinal; page = null })
+    val openGuide = { guideFrom = page; page = PAGE_GUIDE }
+    WelcomeDialog(onDownload = { tab = Tab.Downloads.ordinal; page = null }, onGuide = openGuide)
 
     Box(Modifier.fillMaxSize()) {
         Scaffold(
@@ -227,16 +246,28 @@ private fun AppRoot(shared: MutableStateFlow<String?>, openPlayer: MutableStateF
             ) { screen ->
                 val current = screen.page
                 when {
-                    current == PAGE_SETTINGS -> SettingsScreen(snackbar, onBack = { page = null }, modifier = modifier)
+                    current == PAGE_SETTINGS -> SettingsScreen(snackbar, onBack = { page = null }, onOpenGuide = openGuide, modifier = modifier)
+                    current == PAGE_GUIDE -> GuideScreen(snackbar, onBack = { page = guideFrom }, onOpen = { link ->
+                        page = if (link == GuideLink.Settings) PAGE_SETTINGS else null
+                        when (link) {
+                            GuideLink.Downloads -> tab = Tab.Downloads.ordinal
+                            GuideLink.Search -> tab = Tab.Search.ordinal
+                            GuideLink.Library -> tab = Tab.Library.ordinal
+                            GuideLink.Settings -> {}
+                        }
+                    }, modifier = modifier)
+                    current == PAGE_FOLLOWING -> FollowingScreen(snackbar, onBack = { page = null }, modifier = modifier)
                     current != null && current.startsWith(PAGE_PLAYLIST) ->
                         PlaylistScreen(current.removePrefix(PAGE_PLAYLIST), snackbar, onBack = { page = null }, modifier = modifier)
                     else -> when (Tab.entries[screen.tab]) {
                         Tab.Home -> HomeScreen(
                             snackbar, hasMedia = ui.hasMedia,
                             onOpenSettings = openSettings,
+                            onOpenGuide = openGuide,
                             onOpenSearch = { tab = Tab.Search.ordinal },
                             onOpenDownloads = { tab = Tab.Downloads.ordinal },
                             onOpenPlaylist = openPlaylist,
+                            onOpenFollowing = { page = PAGE_FOLLOWING },
                             onPlaying = openPlayerNow,
                             modifier = modifier,
                         )

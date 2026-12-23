@@ -55,8 +55,10 @@ data class DownloadJob(
     val error: String = "",
     val note: String = "",
     val files: List<SavedFile> = emptyList(),
+    /** Save only this part. */
+    val clip: Clip? = null,
 ) {
-    val displayTitle: String get() = title.ifBlank { url.substringAfter("search1:") }
+    val displayTitle: String get() = title.ifBlank { url.substringAfter("search1:") } + clip?.let { " · ${it.label}" }.orEmpty()
 }
 
 /**
@@ -81,6 +83,8 @@ object Downloads {
     private val SPEED = Regex("at\\s+([\\d.]+\\s*[KMGT]?i?B/s)|DL:([\\d.]+[KMGT]?i?B)")
     /** yt-dlp writes the song's artist, title and length here, for the album cover lookup. */
     private const val META_FILE = "vbd-meta.txt"
+    /** The job's own copy of the archive: what it adds counts only once its files are saved. */
+    private const val ARCHIVE_COPY = "vbd-archive.txt"
     private val ARIA2_TROUBLE = Regex("aria2c|external downloader", RegexOption.IGNORE_CASE)
     private val PROCESSING = listOf(
         "[Merger]", "[ExtractAudio]", "[EmbedSubtitle]", "[FixupM3u8]", "[FixupM4a]",
@@ -88,6 +92,8 @@ object Downloads {
     )
     private const val NOTE_NO_SUBTITLES = "Subtitles were unavailable — downloaded without them"
     private const val NOTE_NO_ART = "The album art could not be added — saved without it"
+    private const val NOTE_NOT_H264 = "Could not be converted to H.264, so it may not play everywhere"
+    private val VIDEO_EXTENSIONS = setOf("mp4", "mkv", "webm", "mov", "m4v", "flv", "avi", "ts", "3gp")
     private const val NOTE_BACKUP = "yt-dlp failed, so the backup downloader (${Backup.NAME}) fetched this"
     private val RATE_LIMIT_BACKOFF_S = listOf(20L, 60L)
 
@@ -99,8 +105,8 @@ object Downloads {
 
     // ------------------------------------------------------------- adding work
 
-    /** Queue every link found in [text]. Returns how many were found. */
-    fun addLinks(text: String, settings: Settings): Int {
+    /** Queue every link found in [text]. Returns how many were found. [clip] is for a single video. */
+    fun addLinks(text: String, settings: Settings, clip: Clip? = null): Int {
         val links = Ytdlp.extractLinks(text)
         for (link in links) {
             val reading = Spotify.looksLike(link) || (settings.playlists && Ytdlp.looksLikePlaylist(link))
@@ -108,6 +114,7 @@ object Downloads {
                 ids.getAndIncrement(), link, settings,
                 needsReading = reading,
                 status = if (reading) JobStatus.Reading else JobStatus.Queued,
+                clip = clip.takeIf { links.size == 1 && !reading },
             )
             _jobs.update { it + job }
             if (reading) scope.launch { read(job) }
@@ -116,14 +123,17 @@ object Downloads {
         return links.size
     }
 
-    /** [playlistTitle] files them in that playlist's folder, when Settings keeps playlists apart. */
-    fun addSearchResults(results: List<SearchResult>, settings: Settings, playlistTitle: String = "") {
+    /** [playlistTitle] files them in that playlist's folder, when Settings keeps playlists apart. Returns the jobs' ids. */
+    fun addSearchResults(
+        results: List<SearchResult>, settings: Settings, playlistTitle: String = "", clip: Clip? = null,
+    ): List<Long> {
         val jobs = results.map {
             DownloadJob(ids.getAndIncrement(), it.url, settings, title = it.title, thumbnail = it.thumbnail,
-                playlistTitle = playlistTitle)
+                playlistTitle = playlistTitle, clip = clip)
         }
         _jobs.update { it + jobs }
         if (jobs.isNotEmpty()) kick()
+        return jobs.map { it.id }
     }
 
     private fun kick() {
@@ -203,19 +213,22 @@ object Downloads {
     }
 
     private suspend fun run(id: Long) {
-        val job = job(id) ?: return
+        val listed = job(id) ?: return
+        // A song is saved from YouTube Music's recording; a video keeps YouTube's first result, which has a real picture.
+        val job = if (listed.settings.audioOnly) listed.copy(url = Streams.watchUrl(listed.url)) else listed
         val workDir = File(app.cacheDir, "work/$id").apply { deleteRecursively(); mkdirs() }
         var withSubs = job.settings.subtitles && !job.settings.audioOnly
         var withArt = job.settings.audioOnly && job.settings.albumArt && job.settings.audioFormat in Ytdlp.ART_FORMATS
         // aria2 fetches each file over many connections; a site that refuses them gets yt-dlp's own downloader.
-        var withAria2 = Engine.aria2Ready
+        // A clip is cut by FFmpeg while it downloads, which neither aria2 nor NewPipe can do.
+        var withAria2 = Engine.aria2Ready && job.clip == null
         var rateLimitHits = 0
         var retriedAfterUpdate = false
         var note = ""
         try {
             // YouTube without subtitles goes to NewPipe first: yt-dlp spends many seconds
             // starting Python and reading the page before the first byte arrives.
-            if (!withSubs && Backup.handles(job.url)) {
+            if (!withSubs && job.clip == null && Backup.handles(job.url)) {
                 Engine.await()      // it unpacks FFmpeg too
                 runBackup(job, workDir, "", first = true) ?: return
                 if (id in cancelled) return
@@ -299,7 +312,7 @@ object Downloads {
      * yt-dlp's, with the backup's reason added.
      */
     private fun runBackup(job: DownloadJob, workDir: File, ytdlpError: String, first: Boolean = false): String? {
-        if (!Backup.handles(job.url)) return ytdlpError
+        if (job.clip != null || !Backup.handles(job.url)) return ytdlpError
         setStatus(job.id, JobStatus.Starting)
         val s = job.settings
         val archive = archiveFile(s)
@@ -327,7 +340,7 @@ object Downloads {
                 job.id in cancelled -> null
                 result.skipped -> { update(job.id) { it.copy(status = JobStatus.Skipped, progress = 1f) }; null }
                 else -> {
-                    if (s.skipExisting) archive.appendText("youtube ${result.videoId}\n")
+                    if (s.skipExisting) File(workDir, ARCHIVE_COPY).writeText("youtube ${result.videoId}\n")
                     finish(job, workDir, "", if (first) "" else NOTE_BACKUP, false)
                     null
                 }
@@ -344,8 +357,13 @@ object Downloads {
     private fun buildRequest(job: DownloadJob, workDir: File, withSubs: Boolean, withArt: Boolean, withAria2: Boolean): YoutubeDLRequest {
         val s = job.settings
         val request = YoutubeDLRequest(job.url)
+        val part = job.clip?.let { " (${it.fileLabel})" }.orEmpty()
         // A post holding several clips numbers them so they do not overwrite each other.
-        request.addOption("-o", File(workDir, "%(title).150B%(playlist_index& - {}|)s.%(ext)s").absolutePath)
+        request.addOption("-o", File(workDir, "%(title).150B%(playlist_index& - {}|)s$part.%(ext)s").absolutePath)
+        job.clip?.let {
+            request.addOption("--download-sections", "*${it.start}-${it.end}")
+            request.addOption("--force-keyframes-at-cuts")      // cut at the second asked for, not at the nearest keyframe
+        }
         request.addOption("--no-playlist")
         request.addOption("--windows-filenames")
         request.addOption("--no-mtime")
@@ -388,13 +406,25 @@ object Downloads {
                 request.addOption("--embed-subs")
             }
         }
-        if (s.skipExisting) request.addOption("--download-archive", archiveFile(s).absolutePath)
+        if (s.skipExisting && job.clip == null) {
+            val copy = File(workDir, ARCHIVE_COPY)
+            archiveFile(s).let { if (it.isFile) it.copyTo(copy, overwrite = true) else copy.delete() }
+            request.addOption("--download-archive", copy.absolutePath)
+        }
         return request
     }
 
     /** One history per output kind, so a video already saved can still be fetched as MP3. */
     private fun archiveFile(s: Settings) =
         File(app.filesDir, if (s.audioOnly) "archive-audio-${s.audioFormat}.txt" else "archive-video.txt")
+
+    /** Adds what [copy] has and [archive] does not. */
+    internal fun keepArchive(copy: File, archive: File) {
+        if (!copy.isFile) return
+        val known = if (archive.isFile) archive.readLines().toSet() else emptySet()
+        val new = copy.readLines().filter { it.isNotBlank() && it !in known }
+        if (new.isNotEmpty()) archive.appendText(new.joinToString("\n", postfix = "\n"))
+    }
 
     fun clearHistory() {
         app.filesDir.listFiles { f -> f.name.startsWith("archive-") }?.forEach { it.delete() }
@@ -427,7 +457,8 @@ object Downloads {
     private fun finish(job: DownloadJob, workDir: File, output: String, note: String, withArt: Boolean) {
         if (job.id in cancelled) return
         val files = workDir.walkTopDown().filter {
-            it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") && ".temp." !in it.name && it.name != META_FILE
+            it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") && ".temp." !in it.name &&
+                it.name != META_FILE && it.name != ARCHIVE_COPY
         }.sortedBy { it.name }.toList()
         if (withArt && files.size == 1) realCover(job, files.single(), File(workDir, META_FILE))
         if (job.id in cancelled) return     // cancelled while the cover went in
@@ -439,15 +470,42 @@ object Downloads {
             }
             return
         }
+        var failedToConvert = false
+        val ready = if (job.settings.audioOnly) files else files.map { file ->
+            toH264(job, file) ?: file.also { failedToConvert = true }
+        }
+        if (job.id in cancelled) return
         setStatus(job.id, JobStatus.Saving)
         val folder = job.playlistTitle.takeIf { job.settings.playlistFolders && it.isNotBlank() }
             ?.let(Ytdlp::safeFolderName)
-        val saved = files.map { MediaSaver.save(app, it, folder) }
+        val saved = ready.map { MediaSaver.save(app, it, folder) }
+        keepArchive(File(workDir, ARCHIVE_COPY), archiveFile(job.settings))
         update(job.id) {
             it.copy(
-                status = JobStatus.Done, progress = 1f, files = saved, note = note, speed = "", etaSeconds = -1,
+                status = JobStatus.Done, progress = 1f, files = saved, speed = "", etaSeconds = -1,
+                note = listOf(note, if (failedToConvert) NOTE_NOT_H264 else "").filter(String::isNotEmpty).joinToString("\n"),
                 title = it.title.ifBlank { files.first().nameWithoutExtension },
             )
+        }
+    }
+
+    /** [file], converted when the site only had another codec; null when that failed. */
+    private fun toH264(job: DownloadJob, file: File): File? {
+        if (file.extension.lowercase() !in VIDEO_EXTENSIONS) return file
+        if (Ffmpeg.videoCodec(app, file) in setOf("", "h264")) return file
+        setStatus(job.id, JobStatus.Processing)
+        val out = File(file.parentFile, "${file.nameWithoutExtension}.converting.mp4")
+        val target = File(file.parentFile, "${file.nameWithoutExtension}.mp4")
+        return try {
+            Ffmpeg.run(app, listOf("-i", file.path, "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
+                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",     // H.264 needs an even width and height
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                "-c:a", if (file.extension.lowercase() in setOf("mp4", "m4v", "mov")) "copy" else "aac",
+                "-c:s", "mov_text", "-movflags", "+faststart", out.path)) { job.id in cancelled }
+            if (target != file && target.exists()) out else { check(out.renameTo(target)); target }
+        } catch (_: Exception) {
+            out.delete()
+            null
         }
     }
 
@@ -459,7 +517,7 @@ object Downloads {
         // Ogg (opus) takes its cover another way; yt-dlp's stays there.
         if (song.extension !in setOf("mp3", "m4a", "flac") || !meta.isFile) return
         val (artist, title, duration) = (meta.readLines().firstOrNull().orEmpty().split('\t') + listOf("", "", ""))
-        val url = runCatching { SongInfo.cover(artist, title, duration.toDoubleOrNull()) }.getOrNull() ?: return
+        val url = runCatching { SongInfo.cover(artist, title, duration.toDoubleOrNull().takeIf { job.clip == null }) }.getOrNull() ?: return
         val cover = File(song.parentFile, "vbd-cover.jpg")
         val out = File(song.parentFile, "vbd-cover-out.${song.extension}")
         try {

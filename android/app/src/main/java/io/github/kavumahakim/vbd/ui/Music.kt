@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -41,6 +42,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -76,13 +78,13 @@ fun SongRow(
         modifier = modifier.clip(RoundedCornerShape(16.dp)).clickable(onClick = onClick),
         colors = ListItemDefaults.colors(
             containerColor = if (highlighted) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent),
-        leadingContent = { Artwork(song.artwork, "", audio = true, modifier = Modifier.size(52.dp), corner = 12.dp) },
+        leadingContent = { Artwork(song.artwork, song.fileUri, audio = !song.mime.startsWith("video/"), modifier = Modifier.size(52.dp), corner = 12.dp) },
         headlineContent = { Text(song.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = {
             val meta = listOf(song.artist, Ytdlp.formatDuration(song.durationSec)).filter { it.isNotEmpty() }
             Text(meta.joinToString(" · "), maxLines = 1, overflow = TextOverflow.Ellipsis)
         },
-        trailingContent = { SongMenuButton(song, say, extraMenu) },
+        trailingContent = { SongMenuButton(song, say, extraMenu = extraMenu) },
     )
 }
 
@@ -90,7 +92,7 @@ fun SongRow(
 @Composable
 fun SongCard(song: Song, subtitle: String = song.artist, onClick: () -> Unit) {
     Column(Modifier.width(148.dp).clip(RoundedCornerShape(20.dp)).clickable(onClick = onClick).padding(6.dp)) {
-        Artwork(song.artwork, "", audio = true, modifier = Modifier.fillMaxWidth().aspectRatio(1f), corner = 20.dp)
+        Artwork(song.artwork, song.fileUri, audio = !song.mime.startsWith("video/"), modifier = Modifier.fillMaxWidth().aspectRatio(1f), corner = 20.dp)
         Spacer(Modifier.height(8.dp))
         Text(song.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -103,13 +105,15 @@ fun SongCard(song: Song, subtitle: String = song.artist, onClick: () -> Unit) {
 fun SongMenuButton(
     song: Song,
     say: (String) -> Unit,
+    menuOpen: MutableState<Boolean> = remember { mutableStateOf(false) },
     extraMenu: @Composable ColumnScope.(close: () -> Unit) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val liked by MusicStore.liked.collectAsState()
-    var open by remember { mutableStateOf(false) }
+    var open by menuOpen
     var addTo by remember { mutableStateOf(false) }
+    var follow by remember { mutableStateOf(false) }
     val isLiked = liked.any { it.key == song.key }
     Box {
         IconButton(onClick = { open = true }) { Icon(Icons.Rounded.MoreVert, contentDescription = "More for ${song.title}") }
@@ -130,7 +134,11 @@ fun SongMenuButton(
             )
             DropdownMenuItem(text = { Text("Add to playlist") }, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, null) },
                 onClick = { close(); addTo = true })
-            DropdownMenuItem(text = { Text("Download") }, leadingIcon = { Icon(Icons.Rounded.Download, null) },
+            if (song.artist.isNotBlank()) {
+                DropdownMenuItem(text = { Text("Follow artist") }, leadingIcon = { Icon(Icons.Rounded.NotificationsActive, null) },
+                    onClick = { close(); follow = true })
+            }
+            if (!song.local) DropdownMenuItem(text = { Text("Download") }, leadingIcon = { Icon(Icons.Rounded.Download, null) },
                 onClick = {
                     close()
                     Downloads.addSearchResults(
@@ -142,6 +150,7 @@ fun SongMenuButton(
             extraMenu(close)
         }
     }
+    if (follow) FollowSheet(song.artist, onDismiss = { follow = false }, say = say)
     if (addTo) AddToPlaylistSheet(listOf(song), onDismiss = { addTo = false }, say = say)
 }
 
@@ -225,7 +234,7 @@ fun PlaylistCover(songs: List<Song>, modifier: Modifier, liked: Boolean = false)
             Icon(Icons.Rounded.Favorite, null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
         }
     } else {
-        Artwork(songs.firstOrNull()?.artwork.orEmpty(), "", audio = true, modifier = modifier, corner = 16.dp)
+        Artwork(songs.firstOrNull()?.artwork.orEmpty(), songs.firstOrNull()?.fileUri.orEmpty(), audio = true, modifier = modifier, corner = 16.dp)
     }
 }
 

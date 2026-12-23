@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
@@ -42,6 +43,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -73,6 +75,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.kavumahakim.vbd.DownloadJob
+import io.github.kavumahakim.vbd.Clip
 import io.github.kavumahakim.vbd.Downloads
 import io.github.kavumahakim.vbd.Engine
 import io.github.kavumahakim.vbd.JobStatus
@@ -81,6 +84,7 @@ import io.github.kavumahakim.vbd.PlayItem
 import io.github.kavumahakim.vbd.PlayerConnection
 import io.github.kavumahakim.vbd.Tracks
 import io.github.kavumahakim.vbd.SettingsStore
+import io.github.kavumahakim.vbd.Spotify
 import io.github.kavumahakim.vbd.Ytdlp
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -102,7 +106,13 @@ fun DownloadScreen(
     val askNotifications = rememberNotificationAsk()
     var input by rememberSaveable { mutableStateOf("") }
     var reading by remember { mutableStateOf(false) }
-    val linkCount = Ytdlp.extractLinks(input).size
+    val links = Ytdlp.extractLinks(input)
+    val linkCount = links.size
+    // A clip belongs to one video: another link, a playlist or Spotify drops it.
+    var clip by remember { mutableStateOf<Clip?>(null) }
+    var clipping by remember { mutableStateOf(false) }
+    val canClip = links.singleOrNull()?.let { !Ytdlp.looksLikePlaylist(it) && !Spotify.looksLike(it) } == true
+    LaunchedEffect(links) { clip = null }
 
     // What is downloading comes first, then what is waiting (in the order it
     // will run), then what has finished, newest first.
@@ -159,13 +169,21 @@ fun DownloadScreen(
     }
 
     fun start() {
-        val count = Downloads.addLinks(input, settings)
+        val count = Downloads.addLinks(input, settings, clip.takeIf { canClip })
         if (count == 0) {
             message("Paste at least one link starting with http.")
         } else {
             input = ""
             askNotifications()
         }
+    }
+
+    if (clipping) {
+        ClipDialog(
+            clip?.start ?: 0, clip?.end ?: 30, "Use",
+            onDismiss = { clipping = false },
+            onWhole = if (clip == null) null else ({ clip = null; clipping = false }),
+        ) { clip = it; clipping = false }
     }
 
     ScreenScaffold(
@@ -192,7 +210,7 @@ fun DownloadScreen(
                     ExtendedFloatingActionButton(
                         onClick = { start() },
                         icon = { Icon(Icons.Rounded.Download, contentDescription = null) },
-                        text = { Text(if (linkCount == 1) "Download" else "Download $linkCount") },
+                        text = { Text(if (clip != null && canClip) "Download clip" else if (linkCount == 1) "Download" else "Download $linkCount") },
                     )
                 }
             }
@@ -218,6 +236,8 @@ fun DownloadScreen(
                     audioOnly = settings.audioOnly,
                     summary = settings.summary,
                     onSummary = onOpenSettings,
+                    clip = clip,
+                    onClip = if (canClip) ({ clipping = true }) else null,
                     onPaste = {
                         val pasted = clipboardText(context)
                         if (pasted.isBlank()) message("The clipboard is empty.")
@@ -326,6 +346,9 @@ private fun LinkCard(
     audioOnly: Boolean,
     summary: String,
     onSummary: () -> Unit,
+    clip: Clip?,
+    /** Null when what is in the box cannot be clipped. */
+    onClip: (() -> Unit)?,
     onPaste: () -> Unit,
 ) {
     Card(
@@ -386,6 +409,15 @@ private fun LinkCard(
             }
             Spacer(Modifier.height(12.dp))
             ModeToggle(audioOnly, Modifier.padding(horizontal = 4.dp))
+            if (onClip != null) {
+                FilterChip(
+                    selected = clip != null,
+                    onClick = onClip,
+                    label = { Text(clip?.let { "Only ${it.label}" } ?: "Only save a part") },
+                    leadingIcon = { Icon(Icons.Rounded.ContentCut, null, Modifier.size(AssistChipDefaults.IconSize)) },
+                    modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+                )
+            }
             AssistChip(
                 onClick = onSummary,
                 label = { Text(summary) },
@@ -423,7 +455,9 @@ private fun JobCard(job: DownloadJob, modifier: Modifier, onOpen: () -> Unit, on
             when (job.status) {
                 JobStatus.Downloading -> {
                     Spacer(Modifier.height(12.dp))
-                    LinearProgressIndicator(progress = { job.progress }, modifier = Modifier.fillMaxWidth())
+                    // FFmpeg fetches a clip without saying how far it is.
+                    if (job.clip != null) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else LinearProgressIndicator(progress = { job.progress }, modifier = Modifier.fillMaxWidth())
                     val detail = listOfNotNull(
                         job.speed.ifEmpty { null },
                         if (job.etaSeconds > 0) "${Ytdlp.formatDuration(job.etaSeconds.toDouble())} left" else null,
@@ -489,7 +523,7 @@ private fun StatusPill(job: DownloadJob) {
     val c = MaterialTheme.colorScheme
     data class Look(val text: String, val icon: ImageVector, val bg: Color, val fg: Color)
     val look = when (job.status) {
-        JobStatus.Downloading -> Look("${(job.progress * 100).toInt()}%", Icons.Rounded.Download, c.primaryContainer, c.onPrimaryContainer)
+        JobStatus.Downloading -> Look(if (job.clip != null) "Downloading" else "${(job.progress * 100).toInt()}%", Icons.Rounded.Download, c.primaryContainer, c.onPrimaryContainer)
         JobStatus.Reading, JobStatus.Starting, JobStatus.Processing, JobStatus.Saving ->
             Look(job.status.label, Icons.Rounded.HourglassTop, c.primaryContainer, c.onPrimaryContainer)
         JobStatus.Queued -> Look("Queued", Icons.Rounded.Schedule, c.surfaceContainerHighest, c.onSurfaceVariant)

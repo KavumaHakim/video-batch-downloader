@@ -9,6 +9,7 @@ downloads/
 download.log
 download_history.json
 settings.json
+following.json
 
 # Editor / OS
 .vscode/

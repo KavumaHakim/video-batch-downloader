@@ -44,7 +44,7 @@ const val SITES_LINE = "YouTube, TikTok, Instagram, Facebook, X, SoundCloud, Vim
  * plainly that it is also a downloader for video and audio from many sites.
  */
 @Composable
-fun WelcomeDialog(onDownload: () -> Unit) {
+fun WelcomeDialog(onDownload: () -> Unit, onGuide: () -> Unit) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("ui", Context.MODE_PRIVATE) }
     var show by remember { mutableStateOf(!prefs.getBoolean("welcomeSeen", false)) }
@@ -68,6 +68,7 @@ fun WelcomeDialog(onDownload: () -> Unit) {
                 Text("Paste links in Downloads, or share a link to this app from any other app.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = { close(); onGuide() }) { Text("Show me how to use it") }
             }
         },
         confirmButton = { Button(onClick = { close(); onDownload() }) { Text("Download something") } },

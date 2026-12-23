@@ -29,26 +29,39 @@ data class LibraryItem(
     val added: Long,
     /** The file itself on Android 9 and older, where there is no MediaStore entry to delete. */
     val file: File? = null,
+    val title: String = name.substringBeforeLast('.'),
+    val artist: String = "",
+    /** Picked from elsewhere on the phone: see [Imports]. */
+    val imported: Boolean = false,
+    /** Taken out of the library while its imported folder stays. */
+    val hidden: Boolean = false,
 ) {
+    /** Every word of [query] is in the title, artist, file name or folder. */
+    fun matches(query: String) = "$title $artist $name $folder".let { all ->
+        query.trim().split(Regex("\\s+")).all { all.contains(it, ignoreCase = true) }
+    }
     val audio: Boolean get() = mime.startsWith("audio/")
-    val title: String get() = name.substringBeforeLast('.')
-    fun toPlayItem() = PlayItem(uri, title, folder, "", mime)
+    fun toPlayItem() = toSong().toPlayItem()
+    fun toSong() = Song(uri.toString(), title, artist, mime = mime)
 }
 
-/** What this app has saved into Download/Video Batch Downloader, newest first. */
+/** What this app has saved into Download/Video Batch Downloader and what was imported, newest first. */
 object Library {
     suspend fun load(context: Context): List<LibraryItem> = withContext(Dispatchers.IO) {
         val items = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) fromMediaStore(context) else fromFolder(context)
-        items.filter { it.mime.startsWith("video/") || it.mime.startsWith("audio/") }.sortedByDescending { it.added }
+        (items + runCatching { Imports.load(context) }.getOrDefault(emptyList())).filter { it.mime.startsWith("video/") || it.mime.startsWith("audio/") }.sortedByDescending { it.added }
     }
 
     private fun fromMediaStore(context: Context): List<LibraryItem> {
         val root = "${Environment.DIRECTORY_DOWNLOADS}/${MediaSaver.FOLDER}/"
         val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-        val columns = arrayOf(
+        // Android 11 and newer read the song's own title and artist from the file.
+        val tagged = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        val columns = listOfNotNull(
             MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.MIME_TYPE,
             MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.DATE_ADDED,
-        )
+            MediaStore.MediaColumns.TITLE.takeIf { tagged }, MediaStore.MediaColumns.ARTIST.takeIf { tagged },
+        ).toTypedArray()
         val out = mutableListOf<LibraryItem>()
         context.contentResolver.query(
             collection, columns, "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?", arrayOf("$root%"), null,
@@ -56,13 +69,17 @@ object Library {
             while (c.moveToNext()) {
                 val name = c.getString(1) ?: continue
                 val path = c.getString(3).orEmpty()
+                val mime = c.getString(2) ?: MediaSaver.mimeOf(name)
+                val song = tagged && mime.startsWith("audio/")
                 out += LibraryItem(
                     uri = ContentUris.withAppendedId(collection, c.getLong(0)),
                     name = name,
-                    mime = c.getString(2) ?: MediaSaver.mimeOf(name),
+                    mime = mime,
                     folder = path.removePrefix(root).trimEnd('/'),
                     size = c.getLong(4),
                     added = c.getLong(5),
+                    title = (if (song) c.getString(6)?.ifBlank { null } else null) ?: name.substringBeforeLast('.'),
+                    artist = if (song) c.getString(7).orEmpty().takeIf { it != MediaStore.UNKNOWN_STRING }.orEmpty() else "",
                 )
             }
         }
@@ -89,16 +106,24 @@ object Library {
     /**
      * Deletes a saved file. Returns null when it is gone, or the request Android
      * wants the user to confirm, for a file an earlier install of the app saved.
+     * An imported file only leaves the library.
      */
     fun delete(context: Context, item: LibraryItem): IntentSender? {
         thumbs.remove(item.uri.toString())
+        if (item.imported) {
+            Imports.remove(context, item)
+            MusicStore.forget(setOf(item.uri.toString()))
+            return null
+        }
         if (item.file != null) {
             if (!item.file.delete()) throw IOException("Could not delete ${item.name}")
             MediaScannerConnection.scanFile(context, arrayOf(item.file.path), null, null)
+            MusicStore.forget(setOf(item.uri.toString()))
             return null
         }
         return try {
             context.contentResolver.delete(item.uri, null, null)
+            MusicStore.forget(setOf(item.uri.toString()))
             null
         } catch (e: SecurityException) {
             when {
@@ -134,6 +159,14 @@ object Library {
         } catch (_: Exception) {
             null
         }
-        bitmap?.also { thumbs.put(uri.toString(), it) }
+        bitmap?.let(::small)?.also { thumbs.put(uri.toString(), it) }
+    }
+
+    /** Frames and covers come out of a file at full size: 80 of those would fill the memory. */
+    private fun small(full: Bitmap): Bitmap {
+        val scale = 480f / maxOf(full.width, full.height)
+        if (scale >= 1) return full
+        return Bitmap.createScaledBitmap(full, (full.width * scale).toInt().coerceAtLeast(1),
+            (full.height * scale).toInt().coerceAtLeast(1), true)
     }
 }

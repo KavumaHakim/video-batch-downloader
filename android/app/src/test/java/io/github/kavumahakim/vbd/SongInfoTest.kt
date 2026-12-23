@@ -1,6 +1,7 @@
 package io.github.kavumahakim.vbd
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SongInfoTest {
@@ -29,9 +30,44 @@ class SongInfoTest {
         assertEquals("Oasis" to "Wonderwall - Live", SongInfo.clean("Oasis", "Wonderwall - Live"))
     }
 
+    @Test fun namesImportedFiles() {
+        assertEquals("Adele - Hello", Imports.titleFromFile("03. Adele_-_Hello.mp3"))
+        assertEquals("Hello", Imports.titleFromFile("01 - Hello.flac"))
+        assertEquals("Hello", Imports.titleFromFile("01 Hello.mp3"))
+        assertEquals("99 Problems", Imports.titleFromFile("99 Problems.mp3"))
+        assertEquals("1-800-273-8255", Imports.titleFromFile("1-800-273-8255.mp3"))
+        assertEquals("22", Imports.titleFromFile("22.mp3"))
+    }
+
     @Test fun parsesLrc() {
         val lines = SongInfo.parseLrc("[ar:Someone]\n[00:01.50]first\n[00:10.00][01:00.00]chorus\n[00:05.25]")
         assertEquals(listOf(1500L to "first", 5250L to "", 10_000L to "chorus", 60_000L to "chorus"), lines)
+    }
+
+    @Test fun looksUpTheSongBehindAnyTitle() {
+        for (title in listOf("Hello (Official Video)", "Hello - Official Music Video", "Hello Official Video HD", "Hello （Official Video）",
+            "Hello (Clip Officiel)", "Adele — Hello (Official Video)", "Adele – Hello Official Lyric Video [4K]", "Adele - Hello (Video Oficial)"))
+            assertEquals(title, "Adele" to "Hello", SongInfo.terms("Adele", title))
+        assertEquals("Lady Gaga" to "Die With A Smile", SongInfo.terms("Lady Gaga,\u00a0Bruno Mars", "Die With A Smile"))
+        assertEquals("a song about it", "The Buggles" to "Video Killed the Radio Star", SongInfo.terms("The Buggles", "Video Killed the Radio Star"))
+    }
+
+    @Test fun picksLyricsForTheVersionPlaying() {
+        fun hit(length: Int, synced: String = "[00:01.00]x", artist: String = "Adele") = org.json.JSONObject()
+            .put("trackName", "Hello").put("artistName", artist).put("duration", length).put("syncedLyrics", synced).put("plainLyrics", "x")
+        fun pick(length: Double?, vararg hits: org.json.JSONObject) =
+            SongInfo.closest(hits.toList(), "Adele", "Hello", length)?.optInt("duration")
+        // The album version comes first, but the video is what is playing.
+        assertEquals(366, pick(367.0, hit(296), hit(369), hit(366)))
+        assertEquals("timed ones before a nearer one without times", 298, pick(296.0, hit(296, synced = ""), hit(298)))
+        assertEquals("another version still has the words", 296, pick(400.0, hit(296)))
+        assertEquals("but not another singer's song", null, pick(400.0, hit(296, artist = "Lionel Richie")))
+    }
+
+    @Test fun movesAllLinesTogether() {
+        assertEquals(listOf(line(71_000, "a"), line(76_000, "b"), line(80_000, "c")),
+            SongInfo.shift(listOf(1000L to "a", 6000L to "b", 10_000L to "c"), 6000, 76_000))
+        assertEquals(listOf(line(0, "a"), line(2000, "b")), SongInfo.shift(listOf(1000L to "a", 6000L to "b"), 6000, 2000))
     }
 
     private fun line(time: Long?, words: String) = LyricLine(time, words)
@@ -51,5 +87,12 @@ class SongInfoTest {
         assertEquals(2, SongInfo.nextWords(listOf(line(null, "a"), line(null, ""), line(null, "b")), 1))
         assertEquals(false, SongInfo.allTimed(listOf(line(1, "a"), line(null, ""), line(null, "b"))))
         assertEquals(true, SongInfo.allTimed(listOf(line(1, "a"), line(null, ""))))
+    }
+
+    /** Instagram states no codec for its H.264 files: they must come before its VP9 streams. */
+    @Test fun takesUnnamedMp4BeforeOtherCodecs() {
+        val order = Ytdlp.formatFor("720p").split("/")
+        val unnamed = order.indexOf("b[height<=?720][vcodec~=?'^(avc|h264)'][ext=mp4]")
+        assertTrue(order.toString(), unnamed > 0 && unnamed < order.indexOf("bv*[height<=720]+ba"))
     }
 }

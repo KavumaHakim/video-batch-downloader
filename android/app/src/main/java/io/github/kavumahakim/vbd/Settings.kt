@@ -51,6 +51,8 @@ data class Settings(
     val seekColor: String = "theme",
     val seekMotion: String = "lively",
     val seekSize: Float = 1f,
+    /** Decibels for each of Equalizer.BANDS. */
+    val equalizer: String = Equalizer.FLAT,
 ) {
     /** One line describing what Start download will produce, e.g. "MP4 · H.264 · 1080p". */
     val summary: String
@@ -109,6 +111,7 @@ object SettingsStore {
             seekColor = prefs.getString("seekColor", d.seekColor) ?: d.seekColor,
             seekMotion = prefs.getString("seekMotion", d.seekMotion) ?: d.seekMotion,
             seekSize = prefs.getFloat("seekSize", d.seekSize).coerceIn(0.7f, 1.5f),
+            equalizer = prefs.getString("equalizer", d.equalizer) ?: d.equalizer,
         )
     }
 
@@ -147,6 +150,7 @@ object SettingsStore {
             .putString("seekColor", s.seekColor)
             .putString("seekMotion", s.seekMotion)
             .putFloat("seekSize", s.seekSize)
+            .putString("equalizer", s.equalizer)
             .apply()
     }
 }

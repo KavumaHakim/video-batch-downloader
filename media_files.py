@@ -6,6 +6,7 @@ card it draws, and must not load QtMultimedia just to do that.
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,15 @@ MEDIA_FILTER = "Media files (" + " ".join(f"*{ext}" for ext in sorted(VIDEO_EXTS
 
 # Stream links from most sites last a few hours; resolve again well before that.
 STREAM_TTL = 2 * 60 * 60
+
+
+# The site's id, which downloads carry at the end of their name: "Song [dQw4w9WgXcQ].mp3".
+_FILE_ID = re.compile(r" \[[\w-]{6,}\]$")
+
+
+def file_title(path: str) -> str:
+    """What to call a file that has no title of its own."""
+    return _FILE_ID.sub("", Path(path).stem)
 
 
 def is_playable(path: str) -> bool:

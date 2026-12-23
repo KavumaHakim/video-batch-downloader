@@ -67,6 +67,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.ui.platform.LocalContext
+import io.github.kavumahakim.vbd.MusicStore
 import io.github.kavumahakim.vbd.PlayerConnection
 import io.github.kavumahakim.vbd.Tracks
 import io.github.kavumahakim.vbd.Song
@@ -127,6 +128,7 @@ fun SearchScreen(snackbar: SnackbarHostState, onQueued: () -> Unit, modifier: Mo
         SearchSession.scope.launch {
             try {
                 results = Search.search(q, site)
+                if (site == "ytmusic" && results.isNotEmpty()) MusicStore.recordSearch(q)
             } catch (e: Exception) {
                 results = emptyList()
                 error = e.message ?: e.toString()

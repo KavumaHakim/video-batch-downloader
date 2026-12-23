@@ -34,7 +34,7 @@ API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 USER_AGENT = "video-batch-downloader"
 EXE_NAME = "VideoBatchDownloader.exe"
-CHECK_EVERY = 24 * 60 * 60
+CHECK_EVERY = 12 * 60 * 60
 CHUNK = 256 * 1024
 OLD_SUFFIX = ".old"
 
@@ -144,12 +144,14 @@ def download(asset: Asset, progress: Optional[Callable[[int, int], None]] = None
 def install(downloaded: Path) -> None:
     """Start the new version. The caller must quit the app straight after."""
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    # Without this the new exe takes itself for a child of this one, and PyInstaller refuses to start it.
+    env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
     if downloaded.name.lower().endswith("-setup.exe"):
         # /SILENT shows progress but asks nothing; the installer's own [Run]
         # entry starts the app again once it is done.
         subprocess.Popen([str(downloaded), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
                           "/CLOSEAPPLICATIONS", f"/DIR={app_dir()}"],
-                         creationflags=flags, close_fds=True)
+                         creationflags=flags, close_fds=True, env=env)
         return
     current = Path(sys.executable).resolve()
     aside = current.with_name(current.name + OLD_SUFFIX)
@@ -160,7 +162,7 @@ def install(downloaded: Path) -> None:
     except OSError:
         aside.rename(current)          # put things back as they were
         raise
-    subprocess.Popen([str(current)], creationflags=flags, close_fds=True, cwd=str(current.parent))
+    subprocess.Popen([str(current)], creationflags=flags, close_fds=True, cwd=str(current.parent), env=env)
 
 
 def clean_leftovers() -> None:

@@ -1,13 +1,21 @@
 package io.github.kavumahakim.vbd
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.job.JobInfo
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.app.job.JobService
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings as AndroidSettings
+import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,9 +40,14 @@ import java.security.MessageDigest
  * tampered APK is refused there as well.
  */
 object AppUpdate {
+    /** Set on the intent that opens the app from the update notification. */
+    const val EXTRA_SHOW_UPDATE = "showUpdate"
     private const val REPO = "KavumaHakim/video-batch-downloader"
     private const val API_LATEST = "https://api.github.com/repos/$REPO/releases/latest"
-    private const val CHECK_EVERY_MS = 24L * 60 * 60 * 1000
+    private const val CHECK_EVERY_MS = 12L * 60 * 60 * 1000
+    private const val JOB_ID = 1
+    private const val CHANNEL = "updates"
+    private const val NOTIFICATION_ID = 3       // 1 and 2 are DownloadService's
     private const val ACTION_RESULT = "io.github.kavumahakim.vbd.INSTALL_RESULT"
 
     data class Release(
@@ -64,8 +77,8 @@ object AppUpdate {
     val state: StateFlow<State> = _state.asStateFlow()
     private var work: Job? = null
 
-    /** Called at launch: checks at most once a day, and stays quiet unless there is news. */
-    fun checkOnLaunch(context: Context) {
+    /** Called when the app comes on screen: checks at most twice a day, and stays quiet unless there is news. */
+    fun checkOnOpen(context: Context) {
         val prefs = prefs(context)
         if (!SettingsStore.current.checkAppUpdates) return
         if (System.currentTimeMillis() - prefs.getLong("lastCheck", 0) < CHECK_EVERY_MS) return
@@ -79,17 +92,74 @@ object AppUpdate {
         if (manual) _state.value = State.Checking
         work = scope.launch {
             val result = runCatching { latest() }
-            prefs(app).edit().putLong("lastCheck", System.currentTimeMillis()).apply()
             val release = result.getOrElse {
                 _state.value = if (manual) State.Failed("Could not reach GitHub: ${it.message}") else State.Idle
                 return@launch
             }
+            // Only a check that worked counts: one made offline is tried again next time.
+            prefs(app).edit().putLong("lastCheck", System.currentTimeMillis()).apply()
             _state.value = when {
                 release == null -> if (manual) State.UpToDate else State.Idle
                 !manual && prefs(app).getString("skipped", "") == release.version -> State.Idle
                 else -> State.Available(release)
             }
         }
+    }
+
+    // ------------------------------------------------- while the app is closed
+
+    /** Has Android run [CheckJob] twice a day when online, also after a restart. */
+    fun schedule(context: Context) {
+        val jobs = context.getSystemService(JobScheduler::class.java)
+        if (jobs.allPendingJobs.any { it.id == JOB_ID }) return     // scheduling again would restart its clock
+        jobs.schedule(
+            JobInfo.Builder(JOB_ID, ComponentName(context, CheckJob::class.java))
+                .setPeriodic(CHECK_EVERY_MS)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPersisted(true)
+                .build()
+        )
+    }
+
+    /** Looks for a new release in the background and says so in a notification. */
+    class CheckJob : JobService() {
+        private var check: Job? = null
+
+        override fun onStartJob(params: JobParameters): Boolean {
+            if (!SettingsStore.current.checkAppUpdates) return false
+            check = scope.launch {
+                runCatching { latest() }.getOrNull()?.let { announce(applicationContext, it) }
+                jobFinished(params, false)
+            }
+            return true
+        }
+
+        override fun onStopJob(params: JobParameters): Boolean {
+            check?.cancel()
+            return true
+        }
+    }
+
+    /** A notification for [release], once per version and never for a skipped one. */
+    internal fun announce(context: Context, release: Release) {
+        val prefs = prefs(context)
+        if (release.version in listOf(prefs.getString("skipped", ""), prefs.getString("announced", ""))) return
+        val manager = context.getSystemService(NotificationManager::class.java)
+        if (!manager.areNotificationsEnabled()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(NotificationChannel(CHANNEL, "App updates", NotificationManager.IMPORTANCE_DEFAULT))
+        }
+        val open = Intent(context, MainActivity::class.java).putExtra(EXTRA_SHOW_UPDATE, true)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        manager.notify(NOTIFICATION_ID, NotificationCompat.Builder(context, CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("Version ${release.version} is available")
+            .setContentText("Tap to see what's new and update.")
+            .setAutoCancel(true)
+            .setContentIntent(PendingIntent.getActivity(context, NOTIFICATION_ID, open,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+            .build())
+        prefs.edit().putString("announced", release.version).apply()
     }
 
     fun skip(context: Context, release: Release) {

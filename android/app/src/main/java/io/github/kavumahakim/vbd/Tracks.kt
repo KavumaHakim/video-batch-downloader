@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
@@ -28,20 +29,25 @@ object Playlists {
 
     /**
      * Blocking. [limit] caps how many videos are taken; 0 takes them all.
-     * yt-dlp reads the list; a YouTube one it cannot read goes to NewPipe.
+     * YouTube playlists are read in-process first, which takes a second or two where yt-dlp
+     * has to start Python; yt-dlp reads everything else and whatever that cannot.
      */
     fun read(url: String, limit: Int): Listing {
         val page = Ytdlp.playlistPage(url)
         val cap = if (limit == 0 && Ytdlp.isMix(url)) MIX_SIZE else limit
-        val listing = try {
-            ytdlpRead(page, cap)
-        } catch (e: YoutubeDLException) {
-            if (!Backup.handlesPlaylist(page)) throw e
-            Log.w("Playlists", "yt-dlp could not read $page, trying NewPipe: ${e.message}")
-            // yt-dlp's reason is the clearer one when neither can read it.
-            runCatching { Backup.playlist(page, cap) }.getOrElse { throw e }
-        }
+        val listing = (if (Backup.handlesPlaylist(page)) inProcess(page, cap) else null) ?: ytdlpRead(page, cap)
         return Listing(listing.isPlaylist, listing.title, listing.entries.filter { it.str("title") !in GONE }, listing.root)
+    }
+
+    /** Null when it cannot be read here, so yt-dlp gets its turn. */
+    private fun inProcess(page: String, limit: Int): Listing? = try {
+        // NewPipe takes YouTube Music's own lists for endless mixes.
+        val musicList = Ytdlp.musicListId(page)
+        val listing = if (musicList != null) YtMusic.playlist(musicList, limit) else Backup.playlist(page, limit)
+        listing.takeIf { it.entries.isNotEmpty() }
+    } catch (e: Exception) {
+        Log.w("Playlists", "Could not read $page in-process, trying yt-dlp: ${e.message}")
+        null
     }
 
     private fun ytdlpRead(url: String, limit: Int): Listing {
@@ -68,7 +74,11 @@ object Playlists {
         return Listing(true, root.str("title").ifEmpty { root.str("id") }, found, root)
     }
 
+    /** What one list page holds, such as a search for channels, without opening what it links to. */
+    fun flat(url: String, limit: Int): List<JSONObject> = flatInfo(url, limit).optJSONArray("entries")?.objects().orEmpty()
+
     private fun flatInfo(url: String, limit: Int): JSONObject {
+        runBlocking { Engine.await() }
         val request = YoutubeDLRequest(url).addOption("--flat-playlist").addOption("-J")
         if (limit > 0) request.addOption("--playlist-end", limit)
         val out = Engine.usingYtdlp { YoutubeDL.getInstance().execute(request) }.out
@@ -135,15 +145,19 @@ object Tracks {
         found.filter { it.key != song.key && it.key !in skip }.distinctBy { it.key }
     }
 
-    /** A Spotify or YouTube playlist link as (its name, its songs), for importing as a playlist. */
-    suspend fun importLink(text: String): Pair<String, List<Song>> = withContext(Dispatchers.IO) {
+    /** A Spotify or YouTube playlist link as (its name, its songs), for importing as a playlist. [early] gets the songs while their covers are still being found. */
+    suspend fun importLink(text: String, early: (List<Song>) -> Unit = {}): Pair<String, List<Song>> = withContext(Dispatchers.IO) {
         // Share sheets often add words around the link.
         val link = Ytdlp.extractLinks(text).firstOrNull() ?: throw IOException("That is not a link.")
-        Engine.await()
         try {
             if (Spotify.looksLike(link)) {
                 val (name, tracks) = Spotify.tracks(link)
-                name to tracks.map { Song(it.searchUrl("ytsearch"), it.title, it.artist, it.artwork) }
+                val songs = tracks.map {
+                    Song(it.searchUrl("ytsearch"), it.title, it.artist, if (SongInfo.isPlaylistPicture(it.artwork)) "" else it.artwork, it.durationSec)
+                }
+                if (songs.none { it.artwork.isEmpty() }) return@withContext name to songs
+                early(songs)
+                name to songs.zip(Spotify.covers(tracks)) { song, cover -> song.copy(artwork = cover) }
             } else {
                 val listing = Playlists.read(link, 0)
                 if (!listing.isPlaylist) throw IOException("That link is a single video, not a playlist.")
@@ -153,11 +167,15 @@ object Tracks {
                 }
             }
         } catch (e: YoutubeDLException) {
-            throw IOException(Ytdlp.cleanError(e.message.orEmpty()))
+            val reason = Ytdlp.cleanError(e.message.orEmpty())
+            throw IOException(if (HIDDEN_LIST.containsMatchIn(reason))
+                "YouTube won't show that playlist. If it is yours, set it to Public or Unlisted first." else reason)
         } catch (e: Spotify.SpotifyException) {
             throw IOException(e.message)
         }
     }
+
+    private val HIDDEN_LIST = Regex("playlist does not exist|playlist is private|private playlist", RegexOption.IGNORE_CASE)
 
     fun fromSearch(results: List<SearchResult>): List<PlayItem> =
         results.map { PlayItem.stream(it.url, it.title, it.uploader, it.thumbnail) }
@@ -177,7 +195,8 @@ object PlaylistImport {
             val message = try {
                 val (name, songs) = Tracks.importLink(link)
                 if (songs.isEmpty()) "That playlist has no songs that can be played."
-                else "Imported ${songs.size} songs into ${MusicStore.createPlaylist(name, songs).name}"
+                else "Imported ${songs.size} songs into ${MusicStore.createPlaylist(name, songs).name}" +
+                    if (Spotify.looksLike(link) && songs.size == Spotify.MAX_LISTED) ". Spotify shares only a playlist's first ${songs.size}." else ""
             } catch (e: Exception) {
                 "Couldn't import: ${e.message}"
             }

@@ -32,6 +32,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -84,6 +85,7 @@ fun PlaylistScreen(id: String, snackbar: SnackbarHostState, onBack: () -> Unit, 
     }
     val isLiked = id == MusicStore.LIKED_ID
     val songs = playlist.songs
+    val streamed = songs.filterNot { it.local }     // files on the phone need no download
 
     ScreenScaffold(
         title = playlist.name,
@@ -123,7 +125,7 @@ fun PlaylistScreen(id: String, snackbar: SnackbarHostState, onBack: () -> Unit, 
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(12.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Button(onClick = { PlayerConnection.play(context, songs.map { it.toPlayItem() }) }, enabled = songs.isNotEmpty()) {
                             Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Play")
                         }
@@ -135,8 +137,9 @@ fun PlaylistScreen(id: String, snackbar: SnackbarHostState, onBack: () -> Unit, 
                         }
                         Box {
                             var downloadMenu by remember { mutableStateOf(false) }
-                            FilledTonalButton(onClick = { downloadMenu = true }, enabled = songs.isNotEmpty()) {
-                                Icon(Icons.Rounded.Download, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Download")
+                            // Only an icon: a third label does not fit across a phone.
+                            FilledTonalIconButton(onClick = { downloadMenu = true }, enabled = streamed.isNotEmpty()) {
+                                Icon(Icons.Rounded.Download, contentDescription = "Download all songs")
                             }
                             DropdownMenu(expanded = downloadMenu, onDismissRequest = { downloadMenu = false }) {
                                 listOf(true to "All as audio", false to "All as video").forEach { (audio, label) ->
@@ -146,11 +149,11 @@ fun PlaylistScreen(id: String, snackbar: SnackbarHostState, onBack: () -> Unit, 
                                         onClick = {
                                             downloadMenu = false
                                             Downloads.addSearchResults(
-                                                songs.map { SearchResult(it.title, it.pageUrl, it.artist, it.durationSec, null, it.artwork) },
+                                                streamed.map { SearchResult(it.title, it.pageUrl, it.artist, it.durationSec, null, it.artwork) },
                                                 SettingsStore.current.copy(audioOnly = audio),
                                                 playlistTitle = playlist.name,
                                             )
-                                            say("Downloading ${songs.size} ${if (songs.size == 1) "song" else "songs"}")
+                                            say("Downloading ${streamed.size} ${if (streamed.size == 1) "song" else "songs"}")
                                         },
                                     )
                                 }

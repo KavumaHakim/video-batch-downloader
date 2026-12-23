@@ -24,11 +24,42 @@ object YtMusic {
     private const val CLIENT_VERSION = "1.20241127.01.00"
     /** The search filter the web client sends for its "Songs" chip. */
     private const val SONGS_FILTER = "EgWKAQIIAWoMEA4QChADEAQQCRAF"
+    /** The one for its "Featured playlists" chip. */
+    private const val PLAYLISTS_FILTER = "EgeKAQQoADgBagwQDhAKEAMQBBAJEAU="
+    private const val REFUSED_PAUSE_MS = 5 * 60_000L
+    @Volatile private var refusedUntil = 0L
+    private val VERSIONS = Regex("\\b(live|acoustic|remix|mix|extended|instrumental|karaoke|cover|slowed|sped up|nightcore)\\b")
     private val DURATION = Regex("^\\d+(?::\\d{2}){1,2}$")
 
-    suspend fun searchSongs(query: String): List<Song> = withContext(Dispatchers.IO) {
-        val data = post("search", JSONObject().put("query", query).put("params", SONGS_FILTER))
-        find(data, "musicResponsiveListItemRenderer").mapNotNull(::songFromListItem)
+    suspend fun searchSongs(query: String): List<Song> = withContext(Dispatchers.IO) { songs(query, waitMs = 8_000) }
+
+    private fun songs(query: String, waitMs: Int = 20_000): List<Song> =
+        find(post("search", JSONObject().put("query", query).put("params", SONGS_FILTER), waitMs), "musicResponsiveListItemRenderer")
+            .mapNotNull(::songFromListItem)
+
+    /**
+     * The song "artist title" names, or null when none of the first results is it. Asked twice:
+     * the same search leaves the right song out now and then. A refusal, which takes many seconds to
+     * arrive, throws and keeps this from asking again for a while: songs must not each wait for one. Blocking.
+     */
+    fun findSong(query: String): Song? {
+        if (System.currentTimeMillis() < refusedUntil) throw IOException("YouTube Music is refusing searches for now")
+        fun ask() = songs(query, waitMs = 5_000).take(5).firstOrNull { isMatch(it.title, it.artist, query) }
+        return try {
+            ask() ?: ask()
+        } catch (e: IOException) {
+            refusedUntil = System.currentTimeMillis() + REFUSED_PAUSE_MS
+            throw e
+        }
+    }
+
+    /** The search always answers with something, so a song it lacks would come back as another one. */
+    internal fun isMatch(title: String, artist: String, query: String): Boolean {
+        fun versions(s: String) = VERSIONS.findAll(s.lowercase()).map { it.value }.toSet()
+        val wanted = SongInfo.norm(query)
+        val name = SongInfo.norm(SongInfo.terms(artist, title).second)
+        return name.isNotEmpty() && name in wanted && versions("$artist $title") == versions(query) &&
+            artist.split(",", "&", " x ", " and ").map(SongInfo::norm).any { it.isNotEmpty() && it in wanted }
     }
 
     /** Up to 50 songs that go with [videoId], the song itself first. */
@@ -47,19 +78,64 @@ object YtMusic {
         }
     }
 
+    /** One of YouTube Music's own playlists or an album, as yt-dlp would list it. [limit] 0 takes it all. Blocking. */
+    fun playlist(listId: String, limit: Int): Playlists.Listing {
+        val data = post("browse", JSONObject().put("browseId", "VL$listId"))
+        val name = text(find(data, "musicResponsiveHeaderRenderer").firstOrNull()?.optJSONObject("title"))
+            .ifEmpty { data.optJSONObject("microformat")?.optJSONObject("microformatDataRenderer")?.str("title").orEmpty() }
+        val shelf = find(data, "musicPlaylistShelfRenderer").firstOrNull()
+        // A longer list goes on in further pages, which yt-dlp follows.
+        if (shelf != null && find(shelf, "continuationItemRenderer").isNotEmpty() && limit !in 1..100) throw IOException("The list has more pages")
+        val rows = find(shelf, "musicResponsiveListItemRenderer")
+        val songs = rows.mapNotNull(::songFromListItem)
+        // An album has no heading of its own here, but every song names it.
+        val album = text(rows.firstOrNull()?.let(::columns)?.getOrNull(2))
+        val entries = (if (limit > 0) songs.take(limit) else songs).map {
+            JSONObject().put("id", it.videoId).put("url", it.pageUrl).put("title", it.title).put("channel", it.artist).put("thumbnail", it.artwork)
+                .put("duration", it.durationSec ?: JSONObject.NULL)
+        }
+        return Playlists.Listing(true, name.ifEmpty { album }.ifEmpty { "Playlist" }, entries, JSONObject())
+    }
+
+    /** Playlists YouTube Music's editors made that match [query]. Blocking. */
+    fun searchPlaylists(query: String): List<Discover.Pick> =
+        find(post("search", JSONObject().put("query", query).put("params", PLAYLISTS_FILTER)), "musicResponsiveListItemRenderer")
+            .mapNotNull { item ->
+                pick(item.optJSONObject("navigationEndpoint"), columns(item).firstOrNull(), thumbnails(item.optJSONObject("thumbnail")))
+            }
+
+    /** The chart playlists for the country the phone is in. Blocking. */
+    fun charts(): List<Discover.Pick> =
+        find(post("browse", JSONObject().put("browseId", "FEmusic_charts")), "musicTwoRowItemRenderer").mapNotNull { item ->
+            pick(item.optJSONObject("navigationEndpoint"), item.optJSONObject("title"), thumbnails(item.optJSONObject("thumbnailRenderer")))
+        }
+
     // ---------------------------------------------------------------- parsing
+
+    private fun pick(endpoint: JSONObject?, title: JSONObject?, thumbs: JSONArray?): Discover.Pick? {
+        val id = endpoint?.optJSONObject("browseEndpoint")?.str("browseId").orEmpty()
+        // "VL" and a list ID: anything else is an artist or an album page.
+        if (!id.startsWith("VL") || text(title).isEmpty()) return null
+        return Discover.Pick(text(title), "YouTube Music", bigThumbnail(thumbs), "https://music.youtube.com/playlist?list=${id.drop(2)}")
+    }
+
+    private fun columns(item: JSONObject) = item.optJSONArray("flexColumns")?.objects().orEmpty()
+        .map { it.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text") }
+
+    private fun thumbnails(o: JSONObject?) =
+        o?.optJSONObject("musicThumbnailRenderer")?.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
 
     private fun songFromListItem(item: JSONObject): Song? {
         val id = item.optJSONObject("playlistItemData")?.str("videoId")?.ifEmpty { null } ?: return null
-        val columns = item.optJSONArray("flexColumns")?.objects().orEmpty()
-            .map { it.optJSONObject("musicResponsiveListItemFlexColumnRenderer")?.optJSONObject("text") }
+        val columns = columns(item)
         val title = text(columns.getOrNull(0)).ifEmpty { return null }
         // "Artist • Album • 3:05": the artist is everything before the first dot.
         val parts = text(columns.getOrNull(1)).split(" • ").map { it.trim() }
-        val duration = parts.lastOrNull { DURATION.matches(it) }
-        val thumbs = item.optJSONObject("thumbnail")?.optJSONObject("musicThumbnailRenderer")
-            ?.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
-        return Song.music(id, title, parts.firstOrNull().orEmpty(), bigThumbnail(thumbs), parseDuration(duration))
+        // Search puts the length after the artist; a playlist has a column of its own for it.
+        val duration = parts.lastOrNull { DURATION.matches(it) } ?: text(item.optJSONArray("fixedColumns")?.optJSONObject(0)
+            ?.optJSONObject("musicResponsiveListItemFixedColumnRenderer")?.optJSONObject("text"))
+        return Song.music(id, title, parts.firstOrNull().orEmpty(), bigThumbnail(thumbnails(item.optJSONObject("thumbnail"))),
+            parseDuration(duration))
     }
 
     private fun text(o: JSONObject?): String =
@@ -68,7 +144,7 @@ object YtMusic {
     /** Covers come at 60 px; the URL's size suffix can ask for a sharper one. */
     private fun bigThumbnail(thumbs: JSONArray?): String {
         val url = thumbs?.objects()?.lastOrNull()?.str("url").orEmpty()
-        return url.replace(Regex("=w\\d+-h\\d+"), "=w544-h544")
+        return url.replace(Regex("=w\\d+-h\\d+"), "=w544-h544").replace(Regex("=s\\d+$"), "=s544")
     }
 
     private fun parseDuration(text: String?): Double? {
@@ -92,7 +168,7 @@ object YtMusic {
         return out
     }
 
-    private fun post(endpoint: String, body: JSONObject): JSONObject {
+    private fun post(endpoint: String, body: JSONObject, waitMs: Int = 20_000): JSONObject {
         body.put("context", JSONObject().put("client", JSONObject()
             .put("clientName", "WEB_REMIX").put("clientVersion", CLIENT_VERSION).put("hl", "en").put("gl", "US")))
         val conn = URL("$BASE$endpoint?prettyPrint=false").openConnection() as HttpURLConnection
@@ -100,7 +176,7 @@ object YtMusic {
             conn.requestMethod = "POST"
             conn.doOutput = true
             conn.connectTimeout = 15_000
-            conn.readTimeout = 20_000
+            conn.readTimeout = waitMs
             conn.setRequestProperty("Content-Type", "application/json")
             conn.setRequestProperty("User-Agent", USER_AGENT)
             conn.setRequestProperty("Origin", "https://music.youtube.com")

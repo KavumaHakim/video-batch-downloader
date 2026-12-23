@@ -92,6 +92,7 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$ytdl")
     implementation("io.github.junkfood02.youtubedl-android:aria2c:$ytdl")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")     // Android's own is only a stub in unit tests
 
     // A second, independent YouTube engine, used when yt-dlp fails on a link.
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1")

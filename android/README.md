@@ -24,16 +24,21 @@ way as on the desktop app.
   colour you mix from a hue and a strength, tinted backgrounds, and pure
   black for OLED screens. Colour changes fade in smoothly. **Screen
   transitions** can slide, fade or be turned off.
+- **How to use the app:** short step-by-step guides, behind **?** on Home and at the top
+  of Settings.
+- **Update notices:** the app looks for a new version twice a day, even while it is
+  closed, and shows a notification when one is out.
 - **Playlists and channels** are split into one card per video. You can limit
   how many videos are taken, and each playlist can go into its own folder.
 - **Spotify links** (tracks, albums, playlists) are read for their track
-  names. Each track is then found on YouTube or SoundCloud, because Spotify's
-  own audio is DRM-protected.
+  names. Each track is then found on YouTube Music, else YouTube (or on
+  SoundCloud, if you choose it for downloads), because Spotify's own audio is
+  DRM-protected. Downloads as video use YouTube.
 - **Search tab:** search YouTube, SoundCloud, Bilibili or Niconico, tick the
   results you want, and download them.
 - **Video is always H.264 in MP4**, up to 1080p. It plays on every phone and
-  PC without converting. Only a site that offers no H.264 at all gets its best
-  other stream.
+  PC. When a site offers no H.264 at all, the app converts the video after
+  downloading it, which can take a while for a long one.
 - **Audio** can be MP3, M4A, Opus, FLAC or WAV.
 - Downloads **carry on in the background**, with a progress notification.
 - **Play without downloading:** tap ▶ on a YouTube search result, or
@@ -48,9 +53,22 @@ way as on the desktop app.
   from the artists you play most, quick picks and your playlists. **♥** a
   song in the player, its notification or any ⋮ menu to add it to Liked
   songs. **Library → Playlists** lets you make playlists, rename them, move
-  songs up or down, and import a Spotify or YouTube playlist from its link.
+  songs up or down, and import a Spotify or YouTube playlist from its link. Spotify shares only the
+  first 100 songs of a playlist.
 - In the player, swipe the cover to turn to the lyrics and back. **Audio / Video** at the
   top swaps the cover for the video; the choice stays until you change it.
+- **Karaoke**, under the lyrics, turns the singing down as the song plays and makes the words
+  bigger. **Singer** keeps a little of the voice as a guide. It works best on studio
+  recordings; a mono recording can't be changed.
+- **Key and equalizer** (player ⋮) raises or lowers a song by up to six semitones at the
+  same speed, and has a five-band equalizer with presets such as Bass boost.
+- **Sleep timer** (player ⋮) pauses after 5 to 90 minutes, or when the song ends.
+- **Home-screen widget** with the cover, like, play and next.
+- **Following:** follow YouTube channels, artists and playlists from **Home**. The app looks
+  for new uploads every six hours, even while it is closed, and notifies you. Switch one on to
+  download its new uploads by itself, on Wi-Fi only.
+- **Only save a part** of a video or song, from one time to another, in **Downloads** or from
+  ⬇ in the player.
 - Pick the seek bar's look (Line, Wave, Bars, Beads, Liquid or Comet), colour, motion and size
   in Settings or the player's ⋮ menu.
   **Start radio** on any song queues songs like it, and **Autoplay** keeps the
@@ -63,6 +81,15 @@ way as on the desktop app.
   queue, shuffle, repeat, speed control, 10-second skips and full-screen
   video. It keeps playing in the background, with controls in the
   notification and on the lock screen. A mini player sits above the tabs.
+- **Import from the phone:** **Library → On this phone → Import** adds songs and videos you
+  already have, or a whole folder, without copying them, and looks up the songs' lyrics. They can
+  be liked, added to playlists, searched and sorted like everything else.
+- **Recommended and trending playlists** on **Home**, from Spotify and YouTube Music. They follow
+  what you search for on YouTube Music and play; that history stays on the phone, though the
+  searches themselves are looked up on YouTube Music and iTunes.
+- **Settings → Backup** saves playlists and likes to a file and restores them.
+- **Android Auto** can browse liked songs, recent ones, music on the phone and playlists. Apps from
+  outside Google Play only show there with **Unknown sources** on in Android Auto's developer settings.
 - **yt-dlp updates itself** once a day, and Settings has an **Update now**
   button. Sites change often, and an old yt-dlp is the usual reason downloads
   start failing.

@@ -13,9 +13,8 @@ import json
 import logging
 import os
 import subprocess
-import threading
 from pathlib import Path
-from typing import Any
+from typing import Callable
 
 from PySide6.QtCore import QThread, Signal
 
@@ -70,90 +69,84 @@ def converted_path(source: Path) -> Path:
     return target if not target.exists() else source.with_name(f"{source.stem} (H.264).mp4")
 
 
+class Cancelled(Exception):
+    pass
+
+
+def convert(ffmpeg: str, source: Path, duration: float, on_progress: Callable[[float], None],
+            cancelled: Callable[[], bool]) -> Path:
+    """Re-encode the picture to H.264 and put the result in source's place. Blocking.
+
+    Returns where the new file is. The original is untouched on any failure.
+    duration is in seconds (0 when unknown); on_progress gets 0 to 1.
+    """
+    target = converted_path(source)
+    temp = source.with_name(f"{source.stem}.converting.mp4")
+    audio = "copy" if source.suffix.lower() in COPY_AUDIO_FROM else "aac"
+    command = [
+        ffmpeg, "-y", "-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:1",
+        "-i", str(source),
+        "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
+        # H.264 needs an even width and height.
+        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", audio, "-c:s", "mov_text", "-movflags", "+faststart",
+        str(temp),
+    ]
+    reason = "FFmpeg stopped with an error"
+    try:
+        # Errors share the progress pipe, so neither can fill up and block FFmpeg.
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                              encoding="utf-8", errors="replace", creationflags=NO_WINDOW) as process:
+            assert process.stdout is not None
+            for line in process.stdout:         # progress comes about twice a second
+                if cancelled():
+                    process.kill()
+                    break
+                key, equals, value = line.strip().partition("=")
+                if key == "out_time_us" and value.isdigit() and duration > 0:
+                    on_progress(min(0.99, int(value) / 1e6 / duration))
+                elif line.strip() and (not equals or " " in key):
+                    reason = line.strip()
+        if cancelled():
+            raise Cancelled()
+        if process.returncode != 0:
+            raise RuntimeError(reason)
+        os.replace(temp, target)
+        if target != source:
+            source.unlink(missing_ok=True)
+        return target
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 class Transcoder(QThread):
-    """Re-encodes one file's picture to H.264, then puts it in the original's place."""
+    """Runs convert() for the player."""
 
     progress = Signal(int)          # percent
     done = Signal(str, str)         # original path, new path
-    failed = Signal(str, str)       # original path, reason
+    failed = Signal(str, str)       # original path, reason ("" when cancelled)
 
     def __init__(self, ffmpeg: str, source: str, duration_ms: int, logger: logging.Logger) -> None:
         super().__init__()
         self.ffmpeg, self.source, self.duration_ms, self.logger = ffmpeg, Path(source), duration_ms, logger
-        self._process: subprocess.Popen[str] | None = None
         self._cancelled = False
 
     def cancel(self) -> None:
         self._cancelled = True
-        process = self._process
-        if process is not None and process.poll() is None:
-            process.kill()
-
-    @staticmethod
-    def _drain(pipe: Any, sink: list[str]) -> None:
-        """Read a pipe to EOF into sink, so it never fills and blocks the process."""
-        try:
-            for line in pipe:
-                sink.append(line)
-        except (OSError, ValueError):
-            pass
 
     def run(self) -> None:
         source = self.source
-        target = converted_path(source)
-        temp = source.with_name(f"{source.stem}.converting.mp4")
-        audio = "copy" if source.suffix.lower() in COPY_AUDIO_FROM else "aac"
-        command = [
-            self.ffmpeg, "-y", "-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:1",
-            "-i", str(source),
-            "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-            "-c:a", audio, "-c:s", "mov_text", "-movflags", "+faststart",
-            str(temp),
-        ]
         self.logger.info("Converting to H.264 for playback: %s", source)
-        errors = ""
         try:
-            self._process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                             encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
-            if self._cancelled:
-                # Cancel arrived before the handle was stored, so cancel() could
-                # not reach the process; stop it now that we hold it.
-                self._process.kill()
-            assert self._process.stdout is not None and self._process.stderr is not None
-            # Drain stderr on its own thread. FFmpeg writes progress to stdout
-            # and its own messages to stderr; reading stdout to the end while a
-            # full stderr pipe buffer blocks FFmpeg would deadlock the pair.
-            stderr_lines: list[str] = []
-            stderr_reader = threading.Thread(
-                target=self._drain, args=(self._process.stderr, stderr_lines), daemon=True)
-            stderr_reader.start()
-            for line in self._process.stdout:
-                key, _, value = line.strip().partition("=")
-                if key == "out_time_us" and value.isdigit() and self.duration_ms > 0:
-                    self.progress.emit(min(99, int(int(value) / 1000 * 100 / self.duration_ms)))
-            code = self._process.wait()
-            stderr_reader.join(timeout=5)
-            errors = "".join(stderr_lines)
-        except OSError as exc:
-            code, errors = -1, str(exc)
-        if self._cancelled or code != 0:
-            temp.unlink(missing_ok=True)
-            if self._cancelled:
-                self.failed.emit(str(source), "")
-            else:
-                reason = (errors.strip().splitlines() or ["FFmpeg stopped with an error"])[-1]
-                self.logger.error("Conversion failed for %s: %s", source, reason)
-                self.failed.emit(str(source), reason)
+            target = convert(self.ffmpeg, source, self.duration_ms / 1000,
+                             lambda part: self.progress.emit(int(part * 100)), lambda: self._cancelled)
+        except Cancelled:
+            self.failed.emit(str(source), "")
             return
-        try:
-            os.replace(temp, target)
-            if target != source:
-                source.unlink(missing_ok=True)
-        except OSError as exc:
-            temp.unlink(missing_ok=True)
-            self.logger.error("Could not replace %s: %s", source, exc)
-            self.failed.emit(str(source), f"the converted file could not replace the original ({exc.strerror})")
+        except (OSError, RuntimeError) as exc:
+            self.logger.error("Conversion failed for %s: %s", source, exc)
+            self.failed.emit(str(source), str(exc))
             return
         self.logger.info("Converted %s -> %s", source, target)
         self.progress.emit(100)

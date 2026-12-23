@@ -11,6 +11,7 @@ import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.localization.Localization
+import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
@@ -20,6 +21,7 @@ import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.schabi.newpipe.extractor.stream.StreamType
 import org.schabi.newpipe.extractor.stream.VideoStream
 import org.json.JSONObject
 import java.io.File
@@ -30,6 +32,7 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -58,6 +61,10 @@ object Backup {
     private const val CHUNK = 2L * 1024 * 1024
     private const val CONNECTIONS = 4
     private const val COVER_LIMIT_S = 10L
+    private const val LOOKUP_TRIES = 3
+    private const val REFUSED_PAUSE_MS = 4_000L
+    private const val REFUSED = "YouTube says to confirm you're not a bot"
+    private const val PAGE_LIFE_MS = 2 * 60_000L
     private const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 
     class Cancelled : Exception()
@@ -98,9 +105,38 @@ object Backup {
      * the same files yt-dlp picks for Normal and Data saver, so cached bytes of a
      * song stay valid whichever engine looked it up. Blocking.
      */
-    fun playerAudio(url: String, dataSaver: Boolean): Pair<StreamInfo, AudioStream> {
+    fun playerAudio(url: String, dataSaver: Boolean): Pair<StreamInfo, AudioStream> =
+        firstLive({ isRefused(it.second.content) }) { attempt -> findAudio(url, dataSaver, fresh = attempt > 0) }
+
+    /** Pages read in the last [PAGE_LIFE_MS]: a song's sound and its picture come from one request, as YouTube refuses who asks a lot. */
+    private val pages = ConcurrentHashMap<String, Pair<Long, StreamInfo>>()
+
+    private fun page(url: String, fresh: Boolean): StreamInfo {
         init()
-        val info = StreamInfo.getInfo(ServiceList.YouTube, resolve(url))
+        val page = resolve(url)
+        val oldest = System.currentTimeMillis() - PAGE_LIFE_MS
+        pages.values.removeIf { it.first < oldest }
+        if (fresh) pages.remove(page)
+        // The picture would only be refused as its sound just was.
+        if (refusedWithin(REFUSED_PAUSE_MS)) throw IOException(REFUSED)
+        return try {
+            pages.computeIfAbsent(page) { System.currentTimeMillis() to StreamInfo.getInfo(ServiceList.YouTube, it) }.second
+        } catch (e: SignInConfirmNotBotException) {
+            refusedAt = System.currentTimeMillis()
+            throw e
+        }
+    }
+
+    @Volatile private var refusedAt = 0L
+
+    /** YouTube lately took this connection for a bot. Asking more only makes that last longer. */
+    fun refusedWithin(ms: Long) = System.currentTimeMillis() - refusedAt < ms
+
+    /** For when a link from one of them stopped working. */
+    fun forgetPages() = pages.clear()
+
+    private fun findAudio(url: String, dataSaver: Boolean, fresh: Boolean): Pair<StreamInfo, AudioStream> {
+        val info = page(url, fresh)
         val m4a = info.audioStreams.filter {
             plainHttp(it) && it.format == MediaFormat.M4A &&
                 (it.audioTrackType == null || it.audioTrackType == AudioTrackType.ORIGINAL)
@@ -112,12 +148,35 @@ object Backup {
     }
 
     /** The best H.264 video-only stream up to [cap] lines tall, to play beside [playerAudio]'s sound. Blocking. */
-    fun playerVideo(url: String, cap: Int): VideoStream {
-        init()
-        val info = StreamInfo.getInfo(ServiceList.YouTube, resolve(url))
-        return bestVideo(info.videoOnlyStreams.filter(::plainHttp), cap)
+    fun playerVideo(url: String, cap: Int): VideoStream = firstLive({ isRefused(it.content) }) { attempt ->
+        val info = page(url, fresh = attempt > 0)
+        bestVideo(info.videoOnlyStreams.filter(::plainHttp), cap)
             ?: throw IOException("NewPipe found no H.264 video stream")
     }
+
+    /**
+     * YouTube hands out some links that answer 403 from the start and never recover,
+     * about one in five when measured; looking the song up again usually gets a good one.
+     */
+    internal fun <T> firstLive(isRefused: (T) -> Boolean, find: (attempt: Int) -> T): T {
+        repeat(LOOKUP_TRIES) { attempt -> find(attempt).let { if (!isRefused(it)) return it } }
+        throw IOException("YouTube refused every link it gave")
+    }
+
+    /** Asks for one byte. Only a refusal counts: on a slow answer the player may still manage. */
+    private fun isRefused(streamUrl: String): Boolean = runCatching {
+        val connection = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 5_000
+            readTimeout = 5_000
+            setRequestProperty("User-Agent", userAgentFor(streamUrl))
+            setRequestProperty("Range", "bytes=0-0")
+        }
+        try {
+            connection.responseCode in setOf(403, 410)
+        } finally {
+            connection.disconnect()
+        }
+    }.getOrDefault(false)
 
     /** The User-Agent googlevideo expects for a link NewPipe found. */
     fun userAgent(streamUrl: String): String = userAgentFor(streamUrl)
@@ -139,17 +198,25 @@ object Backup {
     /** What a YouTube playlist holds, as yt-dlp would list it. [limit] 0 takes it all. Blocking. */
     fun playlist(url: String, limit: Int): Playlists.Listing {
         init()
-        val info = PlaylistInfo.getInfo(ServiceList.YouTube, url)
+        // NewPipe refuses a list named on a youtu.be link; a Mix only opens beside its video.
+        val id = Regex("[?&]list=([\\w-]+)").find(url)?.groupValues?.get(1)
+        val page = if (Ytdlp.isMix(url) || id == null) url else "https://www.youtube.com/playlist?list=$id"
+        val info = PlaylistInfo.getInfo(ServiceList.YouTube, page)
         val items = info.relatedItems.toMutableList()
+        val seen = items.mapTo(mutableSetOf()) { it.url }
         var next = info.nextPage
         while (next != null && (limit == 0 || items.size < limit)) {
-            val more = PlaylistInfo.getMoreItems(ServiceList.YouTube, url, next)
-            if (more.items.isEmpty()) break
+            val more = PlaylistInfo.getMoreItems(ServiceList.YouTube, page, next)
+            // A page of nothing new means the list goes round in circles.
+            if (more.items.count { seen.add(it.url) } == 0) break
             items += more.items
             next = more.nextPage
         }
         val entries = (if (limit > 0) items.take(limit) else items).map {
-            JSONObject().put("url", it.url).put("title", it.name).put("channel", it.uploaderName.orEmpty())
+            // Following a playlist tells its videos apart by ID, and leaves out ones not finished yet.
+            val state = when { it.streamType == StreamType.LIVE_STREAM -> "is_live"; it.duration <= 0 -> "is_upcoming"; else -> "" }
+            JSONObject().put("id", it.url.substringAfter("v=").substringBefore("&")).put("live_status", state)
+                .put("url", it.url).put("title", it.name).put("channel", it.uploaderName.orEmpty())
                 .put("thumbnail", it.thumbnails.maxByOrNull { t -> t.height }?.url.orEmpty())
                 .put("duration", if (it.duration > 0) it.duration else JSONObject.NULL)
         }
@@ -309,6 +376,20 @@ object Backup {
         else -> 0L
     }.coerceAtLeast(0L)
 
+    /** A song found by its name is a recording with a still cover: nothing to watch. */
+    fun hasPicture(url: String) = handles(url) && !isSearch(url)
+
+    fun isSearch(url: String) = SEARCH.containsMatchIn(url.trim())
+
+    /** The page of YouTube Music's recording of the song a search target names, or null when it has none. Blocking. */
+    fun findSong(target: String): String? = YtMusic.findSong(target.trim().replace(SEARCH, ""))?.pageUrl
+
+    /** YouTube's first video for a search target. Blocking. */
+    fun findVideo(target: String): String {
+        init()
+        return resolve(target)
+    }
+
     private fun resolve(url: String): String {
         val match = SEARCH.find(url.trim()) ?: return url
         val query = url.trim().substring(match.range.last + 1)
@@ -439,8 +520,8 @@ object Backup {
     private object Http : Downloader() {
         override fun execute(request: Request): Response {
             val connection = (URL(request.url()).openConnection() as HttpURLConnection).apply {
-                connectTimeout = TimeUnit.SECONDS.toMillis(20).toInt()
-                readTimeout = TimeUnit.SECONDS.toMillis(30).toInt()
+                connectTimeout = TimeUnit.SECONDS.toMillis(10).toInt()
+                readTimeout = TimeUnit.SECONDS.toMillis(12).toInt()
                 requestMethod = request.httpMethod()
                 setRequestProperty("User-Agent", DESKTOP_UA)
                 for ((key, values) in request.headers()) {
@@ -469,27 +550,38 @@ object Backup {
 
 /** Runs the FFmpeg that youtubedl-android unpacks, the same way it does for yt-dlp. */
 object Ffmpeg {
-    fun run(context: Context, args: List<String>, isCancelled: () -> Boolean) {
+    private fun start(context: Context, binary: String, args: List<String>): Process {
         val packages = File(context.noBackupFilesDir, "youtubedl-android/packages")
-        val binary = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
-        val process = ProcessBuilder(listOf(binary.path, "-hide_banner", "-loglevel", "error", "-y") + args)
+        return ProcessBuilder(listOf(File(context.applicationInfo.nativeLibraryDir, binary).path) + args)
             .redirectErrorStream(true)
             .apply {
                 environment()["LD_LIBRARY_PATH"] = listOf("python", "ffmpeg", "aria2c")
                     .joinToString(":") { File(packages, "$it/usr/lib").path }
             }
             .start()
+    }
+
+    /** The codec of a file's first video stream, such as "vp9", or "" when it cannot be told. */
+    fun videoCodec(context: Context, file: File): String = runCatching {
+        val process = start(context, "libffprobe.so", listOf("-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name", "-of", "default=nk=1:nw=1", file.path))
+        process.inputStream.bufferedReader().readText().trim().takeIf { process.waitFor() == 0 }.orEmpty()
+    }.getOrDefault("")
+
+    fun run(context: Context, args: List<String>, isCancelled: () -> Boolean) {
+        val process = start(context, "libffmpeg.so", listOf("-hide_banner", "-loglevel", "error", "-y") + args)
         val output = StringBuilder()
         val reader = Thread { process.inputStream.bufferedReader().forEachLine { output.appendLine(it) } }
         reader.start()
-        while (!process.waitFor(300, TimeUnit.MILLISECONDS)) {
+        // The output ends when FFmpeg does. Process.waitFor with a time limit needs Android 8.
+        while (reader.isAlive) {
             if (isCancelled()) {
                 process.destroy()
                 throw Backup.Cancelled()
             }
+            reader.join(300)
         }
-        reader.join(2000)
-        if (process.exitValue() != 0) {
+        if (process.waitFor() != 0) {
             val tail = output.lines().map { it.trim() }.filter { it.isNotEmpty() }.takeLast(2).joinToString(" ")
             throw IOException("FFmpeg failed: ${tail.ifEmpty { "exit code ${process.exitValue()}" }}")
         }

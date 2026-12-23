@@ -35,6 +35,8 @@ MATCH_SOURCES: list[tuple[str, str]] = [
     ("SoundCloud", "scsearch"),
 ]
 DEFAULT_MATCH_SOURCE = "ytsearch"
+# The embed page lists no more than this many songs, however long the playlist is.
+MAX_LISTED = 100
 
 
 class SpotifyError(RuntimeError):

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import datetime
 import faulthandler
 import gc
+import hashlib
 import json
 import logging
 import math
@@ -23,9 +25,9 @@ from PySide6.QtGui import (
     QAction, QBrush, QCloseEvent, QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QFont,
     QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap,
 )
-from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest, QSslSocket
+from PySide6.QtNetwork import QLocalServer, QLocalSocket, QNetworkAccessManager, QNetworkReply, QNetworkRequest, QSslSocket
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QDoubleSpinBox, QProgressDialog, QScrollArea, QSpinBox, QStyle, QStyledItemDelegate,
     QStyleOptionViewItem, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget,
@@ -33,18 +35,20 @@ from PySide6.QtWidgets import (
 
 from downloader import (
     AUDIO_FORMATS, DEFAULT_SUBTITLE_LANGS, DEFAULT_VIDEO_CODEC, EMBED_SUBTITLE_MODES, LOSSLESS_AUDIO, YT_DLP_IMPORT_ERROR,
-    DownloadConfig, DownloadJob, DownloadManager, PlaylistEntry, clean_error, expand_playlist,
-    drop_unresolvable_path_entries, find_ffmpeg, is_search_query, looks_like_playlist, subtitle_languages, yt_dlp,
+    DownloadConfig, DownloadJob, DownloadManager, PlaylistEntry, clean_error, clip_label, clip_seconds, clip_time,
+    expand_playlist, drop_unresolvable_path_entries, find_ffmpeg, is_search_query, looks_like_playlist, subtitle_languages, yt_dlp,
 )
 import app_update
 import fallback
 import ffmpeg_setup
 import worker_threads
 import ytdlp_update
-from media_files import PlayItem, is_playable
+from follows import FollowingPage
+from guide import GuidePage
+from media_files import PlayItem, file_title, is_playable
 from search import MAX_RESULTS, SEARCH_SITES, SearchResult, format_duration, format_views, search_videos
 from version import APP_VERSION
-from spotify import DEFAULT_MATCH_SOURCE, MATCH_SOURCES, SpotifyError, looks_like_spotify, spotify_tracks
+from spotify import DEFAULT_MATCH_SOURCE, MATCH_SOURCES, MAX_LISTED, SpotifyError, looks_like_spotify, spotify_tracks
 
 
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -52,6 +56,7 @@ FROZEN = bool(getattr(sys, "frozen", False))
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 APP_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
 SETTINGS_FILE = APP_DIR / "settings.json"
+FOLLOWS_FILE = APP_DIR / "following.json"
 LOG_FILE = APP_DIR / "download.log"
 HISTORY_FILE = APP_DIR / "download_history.json"
 CRASH_FILE = APP_DIR / "crash.log"
@@ -64,6 +69,7 @@ UI_ASSETS = BUNDLE_DIR / "assets" / "ui"
 WINDOW_SIZE = QSize(1280, 1000)
 WINDOW_FILL = 0.92
 HISTORY_TAB = 2
+EMPTY_QUEUE = 'Paste a link above to get started. New here? <a href="Guide" style="color:#58a6ff">See how it works</a>'
 # Most events a single poll may handle, so a busy batch cannot starve repaints.
 EVENTS_PER_TICK = 500
 # Entries kept on disk and in the History table. A few long playlists would
@@ -132,7 +138,7 @@ AUDIO_BITRATES = ["320", "256", "192", "128", "96"]
 
 # Combo label -> DownloadConfig.video_codec, with the note shown beside it.
 VIDEO_CODEC_CHOICES: list[tuple[str, str, str]] = [
-    ("H.264", "h264", "Plays on every PC and phone. YouTube offers it up to 1080p."),
+    ("H.264", "h264", "Plays on every PC and phone. YouTube offers it up to 1080p. Other videos are converted to it."),
     ("Best quality (any codec)", "any",
      "Highest resolution the site has, usually VP9 or AV1. Some PCs show those as a black screen."),
     ("VP9", "vp9", "Smaller files, up to 4K. Needs a graphics card that decodes VP9."),
@@ -211,6 +217,18 @@ QListWidget#cards { background: transparent; border: none; outline: none; }
 QListWidget#cards::item { border: none; background: transparent; }
 QListWidget#cards::item:selected { background: transparent; }
 
+QListWidget#topics { background: transparent; border: none; outline: none; }
+QListWidget#topics::item { padding: 9px 12px; border-radius: 6px; }
+QListWidget#topics::item:hover { background: #1b2028; }
+QListWidget#topics::item:selected { background: #1c2b3d; color: #f0f6fc; }
+QTextBrowser#guide { background: #1b2028; border: 1px solid #30363d; border-radius: 10px; padding: 16px; }
+
+QListWidget#plain { background: #0d1117; color: #c9d1d9; border: 1px solid #30363d; border-radius: 8px; outline: none; padding: 4px; }
+QListWidget#plain::item { padding: 6px 8px; border-radius: 6px; }
+QListWidget#plain::item:hover { background: #1b2028; }
+QListWidget#plain::item:selected { background: #1c2b3d; color: #f0f6fc; }
+QListWidget::indicator { width: 16px; height: 16px; border: 1px solid #3d444d; border-radius: 4px; background: #0d1117; }
+QListWidget::indicator:checked { background: #1f6feb; border-color: #58a6ff; image: url(@ui/check.png); }
 QTableWidget { background: #0d1117; alternate-background-color: #11161d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 8px; gridline-color: #21262d; selection-background-color: #1c2b3d; selection-color: #f0f6fc; outline: none; }
 QTableWidget::item { padding: 4px 10px; border: none; }
 QTableWidget::item:hover { background: #161b22; }
@@ -343,7 +361,7 @@ def setup_logger() -> logging.Logger:
 # bad settings.json can never stop the window opening.
 _SETTING_TYPES: dict[str, str] = {
     **dict.fromkeys(("output_folder", "quality", "video_codec", "format", "audio_quality", "subtitles",
-                     "subtitle_langs", "mode", "spotify_source", "ffmpeg_path"), "str"),
+                     "subtitle_langs", "mode", "spotify_source", "ffmpeg_path", "player_equalizer"), "str"),
     **dict.fromkeys(("workers", "playlist_limit", "rate_limit_retries", "search_limit",
                      "player_volume"), "int"),
     **dict.fromkeys(("skip_existing", "playlists", "playlist_folders", "spotify", "incognito",
@@ -393,6 +411,16 @@ def clean_history(data: Any) -> list[dict[str, Any]]:
                 entry[field] = str(value)
         entries.append(entry)
     return entries
+
+
+def save_text(path: Path, text: str) -> None:
+    """Replace a file in one step: a crash or power cut half way leaves the old one."""
+    part = path.with_suffix(".part")
+    with part.open("w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    part.replace(path)
 
 
 def parse_urls(text: str) -> list[str]:
@@ -450,6 +478,10 @@ def format_bytes(value: Any) -> str:
 
 def job_detail(job: DownloadJob) -> str:
     if job.status == "Downloading":
+        if job.clip and not job.downloaded_bytes and not job.converting:
+            return "Fetching that part…"
+        if job.converting:
+            return f"{job.progress:>4.0%}  Converting to H.264" if job.progress else "Converting to H.264…"
         if job.total_bytes:
             amount = f"{format_bytes(job.downloaded_bytes)} / {format_bytes(job.total_bytes)}"
             percent = f"{job.progress:.0%}"
@@ -510,6 +542,65 @@ class SearchWorker(QThread):
                 self.generation, search_videos(self.query, self.prefix, self.limit, self.logger))
         except Exception as exc:
             self.failed.emit(self.generation, clean_error(exc) or exc.__class__.__name__)
+
+
+class ClipDialog(QDialog):
+    """Asks which part of a video to save. clip is None for the whole of it."""
+
+    def __init__(self, parent: QWidget, title: str, clip: tuple[int, int] | None) -> None:
+        super().__init__(parent)
+        self.clip = clip
+        self.setWindowTitle("Save only a part")
+        self.setMinimumWidth(380)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+        name = QLabel(title)
+        name.setTextFormat(Qt.TextFormat.PlainText)
+        name.setWordWrap(True)
+        layout.addWidget(name)
+        row = QHBoxLayout()
+        self.start_edit = QLineEdit(clip_time(clip[0] if clip else 0))
+        self.end_edit = QLineEdit(clip_time(clip[1] if clip else 30))
+        for text, edit in (("Start", self.start_edit), ("End", self.end_edit)):
+            label = QLabel(text)
+            label.setBuddy(edit)
+            row.addWidget(label)
+            row.addWidget(edit, 1)
+            edit.textChanged.connect(self._check)
+        layout.addLayout(row)
+        self.hint = QLabel()
+        self.hint.setObjectName("muted")
+        layout.addWidget(self.hint)
+        buttons = QHBoxLayout()
+        if clip:
+            whole = QPushButton("Whole video")
+            whole.clicked.connect(lambda: self._finish(None))
+            buttons.addWidget(whole)
+        buttons.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        self.ok_btn = QPushButton("Use this part")
+        self.ok_btn.setObjectName("primary")
+        self.ok_btn.setDefault(True)
+        self.ok_btn.clicked.connect(lambda: self._finish(self._typed()))
+        buttons.addWidget(self.ok_btn)
+        layout.addLayout(buttons)
+        self._check()
+
+    def _typed(self) -> tuple[int, int] | None:
+        start, end = clip_seconds(self.start_edit.text()), clip_seconds(self.end_edit.text())
+        return (start, end) if start is not None and end is not None and end > start else None
+
+    def _check(self) -> None:
+        clip = self._typed()
+        self.ok_btn.setEnabled(clip is not None)
+        self.hint.setText(f"{clip_time(clip[1] - clip[0])} long" if clip
+                          else "Write times as minutes:seconds, like 1:30. The end comes after the start.")
+
+    def _finish(self, clip: tuple[int, int] | None) -> None:
+        self.clip = clip
+        self.accept()
 
 
 class PlaylistWorker(QThread):
@@ -782,6 +873,8 @@ class JobCardDelegate(QStyledItemDelegate):
         bits = []
         if job.playlist_title:
             bits.append(job.playlist_title)
+        if job.clip:
+            bits.append(f"only {clip_label(job.clip)}")
         if job.media_count > 1:
             bits.append(f"{job.media_count} files")
         bits.append(source_label(job.url))
@@ -911,12 +1004,16 @@ class MainWindow(QMainWindow):
         self._history_stale = False
         self._reindex_history()
         self._exiting = False
+        self._server: QLocalServer | None = None  # hears from other copies of the app being started
+        self._cleared_links: set[str] = set()     # links in the links file that are done with
         self._tray_hint_shown = False
         self.tray: QSystemTrayIcon | None = None
         self._ffmpeg_fetcher: FFmpegFetcher | None = None
         self._ffmpeg_dialog: QProgressDialog | None = None
         self._ytdlp_updater: YtdlpUpdater | None = None
         self._app_checker: AppUpdateChecker | None = None
+        self._app_release: app_update.Release | None = None    # a newer version that was found
+        self._tray_about = ""                     # what a click on the tray's message opens
         self._app_downloader: AppUpdateDownloader | None = None
         self._app_dialog: QProgressDialog | None = None
         self.search_results: list[SearchResult] = []
@@ -933,6 +1030,7 @@ class MainWindow(QMainWindow):
         self._thumb_wanted: set[str] = set()
         self._player: Any = None                  # the player window, made on first use
         self._player_volume = int(self.settings.get("player_volume", 80))
+        self._player_equalizer = self.settings.get("player_equalizer", "")
 
         self._build_ui()
         self._build_tray()
@@ -940,6 +1038,12 @@ class MainWindow(QMainWindow):
         self._render_history()
         # Out of the way of the first paint; both checks are cheap and quiet.
         QTimer.singleShot(4000, self._startup_update_checks)
+        # The app can sit in the tray for days, so starting it is not the only time to look.
+        self._update_timer = QTimer(self)
+        self._update_timer.setInterval(60 * 60 * 1000)
+        self._update_timer.timeout.connect(lambda: self._check_app_update_if_due(starting=False))
+        self._update_timer.timeout.connect(self.following.check_if_due)
+        self._update_timer.start()
 
         self._reload_timer = QTimer(self)
         self._reload_timer.setSingleShot(True)
@@ -1038,6 +1142,12 @@ class MainWindow(QMainWindow):
         player_btn = QPushButton("Player")
         player_btn.setToolTip("Open the media player")
         player_btn.clicked.connect(self.show_player)
+        # Stays until the update is installed or skipped, for whoever said Later.
+        self.update_btn = QPushButton()
+        self.update_btn.setObjectName("primary")
+        self.update_btn.setVisible(False)
+        self.update_btn.clicked.connect(lambda: self._offer_app_update())
+        title_row.addWidget(self.update_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         title_row.addWidget(player_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(title_row)
         layout.addWidget(self.tool_label)
@@ -1047,6 +1157,15 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_search_tab(), "Search")
         self.tabs.addTab(self._build_history_tab(), "History")
         self.tabs.addTab(self._scrollable(self._build_settings_tab()), "Settings")
+        self.following = FollowingPage(FOLLOWS_FILE, self.logger)
+        self.following.found.connect(self._new_uploads)
+        self.following.download_requested.connect(self._download_uploads)
+        self.following.play_requested.connect(
+            lambda uploads: self.play([self._stream_item(u.url, u.title, u.thumbnail) for u in uploads]))
+        self.tabs.addTab(self.following, "Following")
+        guide = GuidePage()
+        guide.open_requested.connect(self._open_place)
+        self.tabs.addTab(guide, "Guide")
         layout.addWidget(self.tabs, 1)
 
         bottom = QHBoxLayout()
@@ -1091,6 +1210,15 @@ class MainWindow(QMainWindow):
         layout.addLayout(status_row)
         self._format_changed()
         self._update_summary()
+
+    def _open_place(self, name: str) -> None:
+        """Show a tab by its name, or the player."""
+        if name == "Player":
+            self.show_player()
+            return
+        for index in range(self.tabs.count()):
+            if self.tabs.tabText(index).split(" (")[0] == name:
+                self.tabs.setCurrentIndex(index)
 
     def _build_downloads_tab(self) -> QWidget:
         page = QWidget()
@@ -1147,6 +1275,7 @@ class MainWindow(QMainWindow):
         self.links_edit = QLineEdit()
         self.links_edit.setPlaceholderText("Choose a .txt file of links, or drop one onto the window")
         self.links_edit.editingFinished.connect(self._reload_links)
+        self.links_edit.textChanged.connect(lambda _text: self._cleared_links.clear())
         browse = QPushButton("Browse")
         browse.clicked.connect(self._browse_links)
         self.links_clear_btn = QPushButton("Clear")
@@ -1179,6 +1308,11 @@ class MainWindow(QMainWindow):
         self.play_done_btn.setToolTip("Play everything that has finished downloading, in queue order")
         self.play_done_btn.clicked.connect(self._play_finished)
         bar.addWidget(self.play_done_btn)
+        self.clip_btn = QPushButton("Only a part…")
+        self.clip_btn.setObjectName("small")
+        self.clip_btn.setToolTip("Save only part of the selected video, from one time to another")
+        self.clip_btn.clicked.connect(self._clip_selected)
+        bar.addWidget(self.clip_btn)
         self.clear_done_btn = QPushButton("Clear finished")
         self.clear_done_btn.setObjectName("small")
         self.clear_done_btn.setToolTip("Take everything that finished or was skipped out of the queue")
@@ -1206,8 +1340,9 @@ class MainWindow(QMainWindow):
         self.jobs_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.jobs_list.customContextMenuRequested.connect(self._job_menu)
         self.jobs_list.itemDoubleClicked.connect(self._card_double_clicked)
-        self.empty_label = QLabel("Paste a link above to get started.")
+        self.empty_label = QLabel(EMPTY_QUEUE)
         self.empty_label.setObjectName("muted")
+        self.empty_label.linkActivated.connect(self._open_place)
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.empty_label)
         layout.addWidget(self.jobs_list, 1)
@@ -1557,8 +1692,8 @@ class MainWindow(QMainWindow):
             self.codec_box.setItemData(self.codec_box.count() - 1, note, Qt.ItemDataRole.ToolTipRole)
         saved_codec = self.settings.get("video_codec", DEFAULT_VIDEO_CODEC)
         self.codec_box.setCurrentIndex(max(0, self.codec_box.findData(saved_codec)))
-        self.codec_box.setToolTip("The video codec to download in when the site offers it; "
-                                  "anything else is the fallback")
+        self.codec_box.setToolTip("H.264 is always what you get, converted if need be. "
+                                  "The others are used when the site offers them")
         self.codec_box.currentIndexChanged.connect(self._codec_changed)
         self.codec_label = QLabel("Video codec")
         self.codec_note = QLabel()
@@ -1772,9 +1907,13 @@ class MainWindow(QMainWindow):
                 + ytdlp_update.activation_error)
         if self.ytdlp_auto_check.isChecked():
             self._start_ytdlp_update()
+        self._check_app_update_if_due(starting=True)
+        self.following.check_if_due()
+
+    def _check_app_update_if_due(self, starting: bool) -> None:
         last = float(self.settings.get("last_app_update_check", 0) or 0)
         if self.app_update_check.isChecked() and app_update.due(last):
-            self._check_app_update(manual=False)
+            self._check_app_update(manual=False, starting=starting)
 
     def _start_ytdlp_update(self, force: bool = False, manual: bool = False,
                             max_age: float | None = None) -> None:
@@ -1818,13 +1957,13 @@ class MainWindow(QMainWindow):
         if manual:
             self.updates_status.setText(f"Could not update yt-dlp: {error}")
 
-    def _check_app_update(self, manual: bool) -> None:
+    def _check_app_update(self, manual: bool, starting: bool = False) -> None:
         if self._app_checker is not None or self._app_downloader is not None:
             return
         checker = AppUpdateChecker()
         worker_threads.track(checker)
         checker.finished.connect(checker.deleteLater)
-        checker.found.connect(lambda release: self._app_update_found(release, manual))
+        checker.found.connect(lambda release: self._app_update_found(release, manual, starting))
         checker.failed.connect(lambda error: self._app_update_failed(error, manual))
         checker.finished.connect(lambda: setattr(self, "_app_checker", None))
         checker.finished.connect(lambda: self.app_update_btn.setEnabled(True))
@@ -1839,7 +1978,7 @@ class MainWindow(QMainWindow):
         if manual:
             self.updates_status.setText(f"Could not reach GitHub: {error}")
 
-    def _app_update_found(self, release: app_update.Release | None, manual: bool) -> None:
+    def _app_update_found(self, release: app_update.Release | None, manual: bool, starting: bool = False) -> None:
         self.settings["last_app_update_check"] = datetime.datetime.now().timestamp()
         if release is None:
             if manual:
@@ -1848,6 +1987,30 @@ class MainWindow(QMainWindow):
         if not manual and self.settings.get("skipped_app_version") == release.version:
             return
         self.updates_status.setText(f"Version {release.version} is available.")
+        self._app_release = release
+        self.update_btn.setText(f"Update to {release.version}")
+        self.update_btn.setVisible(True)
+        if self.isVisible():
+            # Found while the app was in use: the button is enough, a dialog would interrupt.
+            if manual or starting:
+                self._offer_app_update()
+        elif self.tray:
+            self._tray_about = "update"
+            self.tray.showMessage(f"Version {release.version} is available", "Click to see what's new and update.",
+                                  QSystemTrayIcon.MessageIcon.Information, 10000)
+
+    def _tray_message_clicked(self) -> None:
+        self._show_window()
+        if self._tray_about == "update":
+            self._offer_app_update()
+        elif self._tray_about:
+            self._open_place(self._tray_about)
+
+    def _offer_app_update(self) -> None:
+        """What is new in the version that was found, and the choice to install it."""
+        release = self._app_release
+        if release is None or self._app_downloader is not None:
+            return
         notes = release.notes.strip()
         if len(notes) > 1200:
             notes = notes[:1200].rsplit("\n", 1)[0] + "\n…"
@@ -1862,7 +2025,7 @@ class MainWindow(QMainWindow):
             size = f" ({release.asset.size / 1_048_576:.0f} MB)" if release.asset.size else ""
             install = box.addButton(f"Download and install{size}", QMessageBox.ButtonRole.AcceptRole)
         page = box.addButton("Open release page", QMessageBox.ButtonRole.HelpRole)
-        skip = box.addButton("Skip this version", QMessageBox.ButtonRole.DestructiveRole) if not manual else None
+        skip = box.addButton("Skip this version", QMessageBox.ButtonRole.DestructiveRole)
         box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
         box.exec()
         clicked = box.clickedButton()
@@ -1870,8 +2033,9 @@ class MainWindow(QMainWindow):
             self._download_app_update(release)
         elif clicked is page:
             QDesktopServices.openUrl(QUrl(release.page))
-        elif skip is not None and clicked is skip:
+        elif clicked is skip:
             self.settings["skipped_app_version"] = release.version
+            self.update_btn.setVisible(False)
 
     def _download_app_update(self, release: app_update.Release) -> None:
         if release.asset is None or self._app_downloader is not None:
@@ -1913,9 +2077,13 @@ class MainWindow(QMainWindow):
                 f"Version {release.version} was downloaded but not installed. Check again to install it.")
             return
         self.logger.info("Installing version %s from %s", release.version, path)
+        if self._server is not None:
+            self._server.close()            # or the new version would hand over to this one and quit
         try:
             app_update.install(Path(path))
         except Exception as exc:
+            if self._server is not None:
+                self._server.listen(instance_name())
             self.logger.exception("Could not start the update")
             QMessageBox.warning(self, "Update failed", f"Could not start the new version: {exc}")
             return
@@ -1953,6 +2121,7 @@ class MainWindow(QMainWindow):
         menu.addAction(quit_action)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._tray_activated)
+        self.tray.messageClicked.connect(self._tray_message_clicked)
 
     # ---------------------------------------------------------------- links
     def _toggle_file_source(self, checked: bool) -> None:
@@ -1970,16 +2139,21 @@ class MainWindow(QMainWindow):
     def _browse_links(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Choose links file", "", "Text files (*.txt);;All files (*.*)")
         if path:
-            self.links_edit.setText(path)
-            self._show_file_source()
+            self._use_links_file(path)
             self._reload_links()
+
+    def _use_links_file(self, path: str) -> None:
+        self._cleared_links.clear()         # the same file chosen again is wanted again
+        self.links_edit.setText(path)
+        self._show_file_source()
 
     def _collect_urls(self) -> list[str]:
         urls: list[str] = []
         path_text = self.links_edit.text().strip()
         if path_text:
             try:
-                urls.extend(parse_urls(Path(path_text).read_text(encoding="utf-8", errors="replace")))
+                text = Path(path_text).read_text(encoding="utf-8-sig", errors="replace")
+                urls.extend(url for url in parse_urls(text) if url not in self._cleared_links)
             except OSError as exc:
                 QMessageBox.critical(self, "Cannot read links file", str(exc))
         urls.extend(parse_urls(self.direct_edit.toPlainText()))
@@ -2012,13 +2186,13 @@ class MainWindow(QMainWindow):
                                   thumbnail=entry.thumbnail)
             else:
                 self._add_job(prior, url)
-        # A job being downloaded right now stays, even if its link was taken
-        # out of the box: a worker is still working on it.
+        # A link taken out of the box leaves the batch too, unless a worker is
+        # already on it.
         if self.manager.active:
             queued = {job.url for job in self.jobs}
             self.jobs.extend(job for job in prior.values()
-                             if job.url not in queued
-                             and job.status in {"Downloading", "Waiting"})
+                             if job.url not in queued and job.job_id in self._submitted
+                             and job.status not in TERMINAL and not self.manager.withdraw(job.job_id))
         self.count_label.setText(self._count_text(len(self.jobs), playlists))
         self._render_jobs()
         self._feed_running_batch()
@@ -2141,7 +2315,7 @@ class MainWindow(QMainWindow):
         self.batch_bar.setValue(int(done / total * 1000) if total else 0)
         self.empty_label.setVisible(not self.jobs_list.count())
         if not total:
-            self.empty_label.setText("Paste a link above to get started.")
+            self.empty_label.setText(EMPTY_QUEUE)
         elif not self.jobs_list.count():
             self.empty_label.setText(f"Nothing here under “{self.queue_filter}”.")
         self.clear_done_btn.setEnabled(bool(counts["Done"]) and not self.manager.active)
@@ -2171,16 +2345,22 @@ class MainWindow(QMainWindow):
         self._render_jobs()
 
     def _drop_from_sources(self, gone: set[str]) -> None:
-        """Remove links from the box, and from the expansions they came from."""
-        kept_lines = [line for line in self.direct_edit.toPlainText().splitlines()
-                      if line.strip() not in gone]
+        """Remove links from the box and the links file's list, and from the expansions they came from."""
+        gone = set(gone)
         for url, entries in list(self._expanded.items()):
             remaining = [e for e in entries if e.url not in gone]
             if not remaining:
                 self._expanded.pop(url, None)
-                kept_lines = [line for line in kept_lines if line.strip() != url]
+                gone.add(url)
             else:
                 self._expanded[url] = remaining
+        self._cleared_links |= gone
+        kept_lines = []
+        for line in self.direct_edit.toPlainText().splitlines():
+            links = parse_urls(line)
+            left = [link for link in links if link not in gone]
+            if left or not links:
+                kept_lines.append(line if left == links else " ".join(left))
         self.direct_edit.blockSignals(True)
         self.direct_edit.setPlainText("\n".join(kept_lines))
         self.direct_edit.blockSignals(False)
@@ -2243,6 +2423,8 @@ class MainWindow(QMainWindow):
         if is_basic_url(job.url):
             menu.addAction("Open the source page", lambda: QDesktopServices.openUrl(QUrl(job.url)))
         menu.addAction("Copy link", lambda: QApplication.clipboard().setText(job.url))
+        if len(selected) == 1 and self._can_clip(job):
+            menu.addAction("Save only a part…", lambda: self._clip(job))
         if job.error:
             menu.addAction("Copy the error", lambda: QApplication.clipboard().setText(job.error))
         retryable = [j for j in selected if j.status in RETRYABLE]
@@ -2256,6 +2438,79 @@ class MainWindow(QMainWindow):
                            else "Remove from the queue", lambda: self._remove_jobs(selected))
         menu.exec(self.jobs_list.viewport().mapToGlobal(point))
 
+    # ---------------------------------------------------------------- clips
+    @staticmethod
+    def _can_clip(job: DownloadJob) -> bool:
+        return job.status not in {"Downloading", "Waiting", "Invalid"} and not looks_like_spotify(job.url)
+
+    def _clip_selected(self) -> None:
+        jobs = self._selected_jobs() or (self.jobs if len(self.jobs) == 1 else [])
+        if len(jobs) != 1:
+            self.status_label.setText("Click one card first, then “Only a part…”.")
+        elif self._expands(jobs[0].url) and jobs[0].url not in self._not_playlists:
+            self.status_label.setText("That link is a playlist. Pick one of its videos once it is read.")
+        elif not self._can_clip(jobs[0]):
+            self.status_label.setText("Wait until that download has finished.")
+        else:
+            self._clip(jobs[0])
+
+    def _clip(self, job: DownloadJob) -> None:
+        dialog = ClipDialog(self, job.title or job.url, job.clip)
+        if dialog.exec() != QDialog.DialogCode.Accepted or dialog.clip == job.clip:
+            return
+        job.clip = dialog.clip
+        if job.status != "Queued":         # one already waiting in a batch must not be handed over twice
+            self._requeue(job)
+        self._sync_row(job)
+        self._update_summary()
+        self.status_label.setText(f"Only {clip_label(job.clip)} will be saved. Press Start download."
+                                  if job.clip else "The whole video will be saved.")
+
+    # ------------------------------------------------------------ following
+    def _new_uploads(self, uploads: list) -> None:
+        """The channels followed have something new."""
+        self._show_news_count()
+        names = ", ".join(dict.fromkeys(name for name, _upload in uploads))
+        text = f"New from {names}" if len(uploads) == 1 else f"{len(uploads)} new from {names}"
+        if self.isVisible():
+            self.status_label.setText(text)
+        elif self.tray:
+            self._tray_about = "Following"
+            self.tray.showMessage(text, "\n".join(upload.title for _name, upload in uploads[:4]),
+                                  QSystemTrayIcon.MessageIcon.Information, 10000)
+
+    def _show_news_count(self) -> None:
+        count = self.following.news_count
+        self.tabs.setTabText(self.tabs.indexOf(self.following), f"Following ({count})" if count else "Following")
+
+    def _download_uploads(self, uploads: list, automatic: bool) -> None:
+        """Queue and start (channel, upload) pairs, leaving the rest of the queue as it is."""
+        self._show_news_count()
+        if automatic and not find_ffmpeg(self.ffmpeg_edit.text().strip()):
+            return                      # nobody may be there to answer; asked for at the next Start
+        if not automatic and not self._require_ffmpeg():
+            return
+        known = set(self._collect_urls())
+        fresh = [upload.url for _name, upload in uploads if upload.url not in known]
+        if fresh:
+            self._append_direct("\n".join(fresh))
+            self._reload_links()
+        named = {upload.url: (name, upload) for name, upload in uploads}
+        jobs = []
+        for job in self.jobs:
+            if job.url not in named or job.status not in {"Queued", *RETRYABLE}:
+                continue
+            name, upload = named[job.url]
+            job.title, job.playlist_title = job.title or upload.title, name
+            job.thumbnail = job.thumbnail or upload.thumbnail
+            jobs.append(job)
+        jobs = [job for job in jobs if job.job_id not in self._submitted]
+        for job in jobs:
+            if job.status in RETRYABLE:
+                self._requeue(job)
+        if jobs:
+            self._launch(jobs)
+
     # --------------------------------------------------------------- player
     def player_window(self) -> Any:
         """The player, made the first time it is needed.
@@ -2266,8 +2521,9 @@ class MainWindow(QMainWindow):
         if self._player is None:
             from player import PlayerWindow
             self._player = PlayerWindow(self.logger, self._player_volume, app_icon(),
-                                        lambda: find_ffmpeg(self.ffmpeg_edit.text().strip()))
+                                        lambda: find_ffmpeg(self.ffmpeg_edit.text().strip()), self._player_equalizer)
             self._player.volume_changed.connect(self._player_volume_changed)
+            self._player.equalizer_changed.connect(self._player_equalizer_changed)
             self._player.file_replaced.connect(self._file_replaced)
             self._player.download_requested.connect(self._download_from_player)
         return self._player
@@ -2282,6 +2538,10 @@ class MainWindow(QMainWindow):
 
     def _player_volume_changed(self, value: int) -> None:
         self._player_volume = value
+
+    def _player_equalizer_changed(self, gains: str) -> None:
+        self._player_equalizer = gains
+        self._save_settings()
 
     def _file_replaced(self, old: str, new: str) -> None:
         """A download was converted for playback; point everything at the new file."""
@@ -2328,7 +2588,7 @@ class MainWindow(QMainWindow):
             return None
         source = source_label(url) if url else ""
         name = Path(path).name
-        return PlayItem(title=title or Path(path).stem, path=path, page_url=url, thumbnail=thumbnail,
+        return PlayItem(title=title or file_title(path), path=path, page_url=url, thumbnail=thumbnail,
                         subtitle=f"{source}  ·  {name}" if source else name)
 
     def _stream_item(self, url: str, title: str = "", thumbnail: str = "") -> PlayItem | None:
@@ -2608,12 +2868,21 @@ class MainWindow(QMainWindow):
             return
         if not self._require_ffmpeg():
             return
+        # A playlist that could not be read, being offline say, gets another look.
+        self._not_playlists -= {job.url for job in self.jobs if job.status in RETRYABLE}
         if self._expand_playlists_then_start():
             return
         self._start_pending()
 
     def _start_pending(self) -> None:
-        pending = [j for j in self.jobs if j.status in {"Queued", *RETRYABLE} and is_queueable(j.url)]
+        for job in self.jobs:
+            if job.status in RETRYABLE:
+                self._requeue(job)
+        pending = [j for j in self.jobs if j.status == "Queued" and is_queueable(j.url)
+                   and j.job_id not in self._submitted]
+        if not pending and self.manager.active:
+            self.status_label.setText(f"Already downloading — {self._active_count()} still to go")
+            return
         if not pending:
             QMessageBox.information(self, "Nothing to download", "Add at least one valid URL via the links file or the direct links box.")
             return
@@ -2747,6 +3016,9 @@ class MainWindow(QMainWindow):
         if cancelled:
             self.status_label.setText("Cancelled while reading links.")
             return
+        limit = self.playlist_limit_spin.value()
+        cut_short = not 0 < limit <= MAX_LISTED and any(
+            looks_like_spotify(url) and len(entries) == MAX_LISTED for url, entries in found.items())
         added = sum(len(entries) for entries in found.values())
         if added:
             self.status_label.setText(
@@ -2759,26 +3031,30 @@ class MainWindow(QMainWindow):
             stuck = next(((url, why) for url, why in problems if looks_like_spotify(url)), None)
             if stuck:
                 self.status_label.setText(f"Could not read that Spotify link — {stuck[1]}")
-        if self.manager.active:
-            # This was a link dropped into a batch that is already running:
-            # the reload above has already handed its videos over, and there
-            # is nothing to start.
-            return
-        self._start_pending()
+        # A link dropped into a batch that is already running has nothing to
+        # start: the reload above has already handed its videos over.
+        if not self.manager.active:
+            self._start_pending()
+        if cut_short:
+            self.status_label.setText(
+                f"{self.status_label.text()}  Spotify shares only a playlist's first {MAX_LISTED} songs.")
 
     def _retry_failed(self) -> None:
         self._retry_jobs([j for j in self.jobs if j.status in RETRYABLE])
+
+    def _requeue(self, job: DownloadJob) -> None:
+        job.status, job.error, job.output_path = "Queued", "", ""
+        job.note, job.media_count = "", 0
+        job.progress, job.downloaded_bytes, job.total_bytes, job.speed, job.eta = 0.0, 0, None, None, None
+        self._submitted.discard(job.job_id)
+        self._sync_row(job)
 
     def _retry_jobs(self, jobs: list[DownloadJob]) -> None:
         jobs = [j for j in jobs if j.status in RETRYABLE and is_queueable(j.url)]
         if not jobs:
             return
         for job in jobs:
-            job.status, job.error, job.output_path = "Queued", "", ""
-            job.note, job.media_count = "", 0
-            job.progress, job.downloaded_bytes, job.total_bytes, job.speed, job.eta = 0.0, 0, None, None, None
-            self._submitted.discard(job.job_id)
-            self._sync_row(job)
+            self._requeue(job)
         self._update_summary()
         self._launch(jobs)
 
@@ -2838,6 +3114,8 @@ class MainWindow(QMainWindow):
                 self._start_ytdlp_update(max_age=ytdlp_update.RETRY_AFTER_FAILURE)
             return
         if kind == "batch_complete":
+            if self.manager.active:         # the next batch began before this arrived
+                return
             self.cancel_btn.setEnabled(False)
             self._submitted.clear()
             self._write_history()
@@ -2850,6 +3128,7 @@ class MainWindow(QMainWindow):
                 self._sync_row(job)
             self._update_summary()
             if self.tray and not self.isVisible():
+                self._tray_about = ""
                 self.tray.showMessage("Video Batch Downloader", f"Batch finished: {completed} completed, {failed} failed.", QSystemTrayIcon.MessageIcon.Information, 5000)
             return
         if kind == "batch_status":
@@ -2874,6 +3153,8 @@ class MainWindow(QMainWindow):
             job.media_count = int(event.get("media_count") or 0)
             if job.status in TERMINAL:
                 self._record_history(job)
+            if job.status in {"Completed", "Skipped"} and not job.clip and self.following.downloaded(job.url):
+                self._show_news_count()
             self._summary_timer.start()
         self._sync_row(job)
 
@@ -3034,13 +3315,14 @@ class MainWindow(QMainWindow):
             "ffmpeg_path": self.ffmpeg_edit.text(),
             "search_limit": self.search_limit.value(),
             "player_volume": self._player_volume,
+            "player_equalizer": self._player_equalizer,
             "auto_update_ytdlp": self.ytdlp_auto_check.isChecked(),
             "check_app_updates": self.app_update_check.isChecked(),
             "last_app_update_check": self.settings.get("last_app_update_check", 0),
             "skipped_app_version": self.settings.get("skipped_app_version", ""),
         }
         try:
-            SETTINGS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            save_text(SETTINGS_FILE, json.dumps(data, indent=2))
         except OSError as exc:
             self.logger.error("Failed to write settings: %s", exc)
 
@@ -3115,9 +3397,6 @@ class MainWindow(QMainWindow):
     def _write_history(self) -> None:
         if self.incognito:
             return
-        for job in self.jobs:
-            if job.status in TERMINAL:
-                self._record_history(job)
         self._flush_history()
         self._history_stale = True
         if self.tabs.currentIndex() == HISTORY_TAB:
@@ -3129,7 +3408,7 @@ class MainWindow(QMainWindow):
             self.history = self.history[-HISTORY_LIMIT:]
             self._reindex_history()
         try:
-            HISTORY_FILE.write_text(json.dumps(self.history, indent=2), encoding="utf-8")
+            save_text(HISTORY_FILE, json.dumps(self.history, indent=2))
         except OSError as exc:
             self.logger.error("Failed to write history: %s", exc)
         self._history_dirty = False
@@ -3205,9 +3484,11 @@ class MainWindow(QMainWindow):
         if mime.hasUrls():
             local = [u.toLocalFile() for u in mime.urls() if u.isLocalFile()]
             remote = [u.toString() for u in mime.urls() if not u.isLocalFile()]
-            if local:
-                self.links_edit.setText(local[0])
-                self._show_file_source()
+            lists = [path for path in local if path.lower().endswith(".txt")]
+            if lists:
+                self._use_links_file(lists[0])
+            elif local:                     # anything else, such as a video, is not a list of links
+                self.status_label.setText("Drop a .txt file of links, or the links themselves.")
             if remote:
                 self._append_direct(" ".join(remote))
         elif mime.hasText():
@@ -3235,6 +3516,7 @@ class MainWindow(QMainWindow):
         self.tray.show()
         if not self._tray_hint_shown:
             self._tray_hint_shown = True
+            self._tray_about = ""
             self.tray.showMessage("Still running", "Video Batch Downloader is in the system tray. Right-click the icon to show or exit.", QSystemTrayIcon.MessageIcon.Information, 4000)
 
     def _tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -3244,9 +3526,33 @@ class MainWindow(QMainWindow):
     def _show_window(self) -> None:
         if self.tray:
             self.tray.hide()
-        self.showNormal()
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
         self.raise_()
         self.activateWindow()
+
+    def answer(self, server: QLocalServer) -> None:
+        """Starting the app again shows this window, or plays the files it was given."""
+        self._server = server
+        server.newConnection.connect(self._started_again)
+        self._started_again()
+
+    def _started_again(self) -> None:
+        while (socket := self._server.nextPendingConnection()) is not None:
+            if not socket.bytesAvailable():
+                socket.waitForReadyRead(1000)
+            try:
+                files = json.loads(bytes(socket.readAll()))
+            except ValueError:
+                files = []
+            socket.disconnected.connect(socket.deleteLater)
+            socket.write(b"ok")
+            socket.disconnectFromServer()
+            items = [item for item in (self._file_item(str(path), "") for path in files) if item]
+            if items:
+                self.play(items)
+            else:
+                self._show_window()
 
     def _confirm_exit(self) -> bool:
         if not self.manager.active:
@@ -3266,8 +3572,14 @@ class MainWindow(QMainWindow):
         # destroying it, which would otherwise abort the process.
         if not worker_threads.stop_all(3000):
             self.logger.warning("Exiting with %d worker(s) still busy", len(worker_threads.running()))
+        while not self.events.empty():      # what finished while the workers were being stopped
+            event = self.events.get_nowait()
+            if event["type"] == "status":
+                self._handle_event(event)
         self._save_settings()
         self._write_history()
+        if self._server is not None:
+            self._server.close()            # a copy started meanwhile was waiting for the files above
         if self.tray:
             self.tray.hide()
 
@@ -3317,6 +3629,24 @@ def apply_theme(app: QApplication) -> None:
     app.setStyleSheet(STYLE.replace("@ui", UI_ASSETS.as_posix()))
 
 
+def instance_name() -> str:
+    """The same for every copy that would share this one's settings and history files."""
+    return "vbd-" + hashlib.sha1(f"{Path.home()}|{APP_DIR}".lower().encode("utf-8")).hexdigest()[:16]
+
+
+def hand_over(files: list[str]) -> bool:
+    """Pass the files to the copy that is already running. False when there is none, or it is closing."""
+    socket = QLocalSocket()
+    socket.connectToServer(instance_name())
+    if not socket.waitForConnected(1000):
+        return False
+    if sys.platform == "win32":             # or its window would only flash in the taskbar
+        ctypes.windll.user32.AllowSetForegroundWindow(-1)
+    socket.write(json.dumps(files).encode("utf-8"))
+    socket.waitForBytesWritten(1000)
+    return socket.waitForReadyRead(15_000)  # it may still be starting itself
+
+
 def main() -> None:
     enable_crash_log()
     for entry in drop_unresolvable_path_entries():
@@ -3325,6 +3655,12 @@ def main() -> None:
     app.setApplicationName("Video Batch Downloader")
     app.setWindowIcon(app_icon())
     app.setQuitOnLastWindowClosed(False)
+    files = [os.path.abspath(arg) for arg in sys.argv[1:]]
+    if hand_over(files):
+        return
+    server = QLocalServer(app)
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    server.listen(instance_name())
     app._collector = GuiThreadCollector(app)   # before any download thread starts
     configure_tls()
     apply_theme(app)
@@ -3332,7 +3668,8 @@ def main() -> None:
     window.show()
     # Media files handed to the exe ("Open with", or dropped on its icon) go
     # straight to the player.
-    window.play([MainWindow._file_item(arg, "") for arg in sys.argv[1:]])
+    window.play([MainWindow._file_item(path, "") for path in files])
+    window.answer(server)
     code = app.exec()
     if worker_threads.running() or window.manager.active:
         # Settings and history are saved by now. Tearing Qt down would destroy

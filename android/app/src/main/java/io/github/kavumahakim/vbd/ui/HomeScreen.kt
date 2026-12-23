@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Headphones
@@ -30,25 +31,35 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.kavumahakim.vbd.Discover
 import io.github.kavumahakim.vbd.MusicStore
 import io.github.kavumahakim.vbd.PlayerConnection
 import io.github.kavumahakim.vbd.Song
+import io.github.kavumahakim.vbd.Tracks
 import kotlinx.coroutines.launch
 import java.util.Calendar
 
@@ -57,9 +68,11 @@ fun HomeScreen(
     snackbar: SnackbarHostState,
     hasMedia: Boolean,
     onOpenSettings: () -> Unit,
+    onOpenGuide: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenPlaylist: (String) -> Unit,
+    onOpenFollowing: () -> Unit,
     onPlaying: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -72,6 +85,10 @@ fun HomeScreen(
     val recent = remember(history) { MusicStore.recent(12) }
     val picks = remember(history) { MusicStore.topPlayed(8) }
     val seeds = remember(history) { MusicStore.mixSeeds(6) }
+    val searches by MusicStore.searches.collectAsState()
+    val shelves by Discover.shelves.collectAsState()
+    var opened by remember { mutableStateOf<Discover.Pick?>(null) }
+    LaunchedEffect(searches) { Discover.refresh() }
     fun say(text: String) {
         scope.launch { snackbar.currentSnackbarData?.dismiss(); snackbar.showSnackbar(text) }
     }
@@ -83,7 +100,10 @@ fun HomeScreen(
         title = greeting(),
         snackbar = snackbar,
         modifier = modifier,
-        actions = { IconButton(onClick = onOpenSettings) { Icon(Icons.Rounded.Settings, contentDescription = "Settings") } },
+        actions = {
+            IconButton(onClick = onOpenGuide) { Icon(Icons.AutoMirrored.Rounded.HelpOutline, contentDescription = "How to use the app") }
+            IconButton(onClick = onOpenSettings) { Icon(Icons.Rounded.Settings, contentDescription = "Settings") }
+        },
     ) { inner ->
         LazyColumn(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = inner.calculateTopPadding(), bottom = 24.dp),
@@ -118,7 +138,7 @@ fun HomeScreen(
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                     ) {
                         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Artwork(song.artwork, "", audio = true, modifier = Modifier.size(56.dp), corner = 14.dp)
+                            Artwork(song.artwork, song.fileUri, audio = true, modifier = Modifier.size(56.dp), corner = 14.dp)
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text("Pick up where you left off", style = MaterialTheme.typography.labelMedium)
@@ -135,6 +155,7 @@ fun HomeScreen(
 
             // The app opens on music, so keep saying it downloads too.
             item(key = "download") { DownloadPromoCard(onOpenDownloads, Modifier.padding(top = 8.dp)) }
+            item(key = "following") { FollowingCard(onOpenFollowing, Modifier.padding(top = 8.dp)) }
 
             if (recent.isNotEmpty()) {
                 item(key = "recent-h") { SectionHeader("Recently played") }
@@ -161,6 +182,16 @@ fun HomeScreen(
                 }
             }
 
+            for ((name, found) in listOf("Recommended for you" to shelves.forYou, "Trending" to shelves.trending)) {
+                if (found.isEmpty()) continue
+                item(key = "$name-h") { SectionHeader(name) }
+                item(key = name) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(found, key = { it.link }) { pick -> PickCard(pick) { opened = pick } }
+                    }
+                }
+            }
+
             if (picks.size >= 3) {
                 item(key = "picks-h") {
                     SectionHeader("Quick picks", "Play all") { play(picks); onPlaying() }
@@ -182,6 +213,55 @@ fun HomeScreen(
                         PlaylistCard(p.name, "${p.songs.size} songs", p.songs) { onOpenPlaylist(p.id) }
                     }
                 }
+            }
+        }
+    }
+    opened?.let { pick ->
+        PickSheet(pick, onPlay = { songs, i -> opened = null; play(songs, i); onPlaying() }, onDismiss = { opened = null }, say = ::say)
+    }
+}
+
+/** A playlist from Spotify or YouTube Music. */
+@Composable
+private fun PickCard(pick: Discover.Pick, onClick: () -> Unit) {
+    Column(Modifier.width(148.dp).clip(RoundedCornerShape(20.dp)).clickable(onClick = onClick).padding(6.dp)) {
+        Artwork(pick.artwork, "", audio = true, modifier = Modifier.fillMaxWidth().aspectRatio(1f), corner = 20.dp)
+        Spacer(Modifier.height(8.dp))
+        Text(pick.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(pick.source, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/** What is in [pick], to play as it is or keep as a playlist. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PickSheet(pick: Discover.Pick, onPlay: (List<Song>, Int) -> Unit, onDismiss: () -> Unit, say: (String) -> Unit) {
+    var ready by remember(pick) { mutableStateOf(false) }      // the covers are in too, so they are saved with the songs
+    val found by produceState<Result<List<Song>>?>(null, pick) {
+        value = runCatching { Tracks.importLink(pick.link) { value = Result.success(it) }.second }
+        ready = true
+    }
+    val songs = found?.getOrNull().orEmpty()
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(Modifier.padding(horizontal = 24.dp)) {
+            Text(pick.title, style = MaterialTheme.typography.titleLarge)
+            Text(if (songs.isEmpty()) pick.source else "${pick.source} · ${songs.size} songs",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { onPlay(songs, 0) }, enabled = songs.isNotEmpty()) { Text("Play") }
+                FilledTonalButton(
+                    onClick = { MusicStore.createPlaylist(pick.title, songs); say("Saved to your playlists"); onDismiss() },
+                    enabled = ready && songs.isNotEmpty(),
+                ) { Text("Save to my playlists") }
+            }
+        }
+        val state = found
+        when {
+            state == null -> LinearProgressIndicator(Modifier.fillMaxWidth().padding(24.dp))
+            songs.isEmpty() -> Text("Couldn't open this playlist: ${state.exceptionOrNull()?.message ?: "it has no songs"}",
+                Modifier.padding(24.dp))
+            else -> LazyColumn(contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
+                itemsIndexed(songs) { i, song -> SongRow(song, onClick = { onPlay(songs, i) }, say = say) }
             }
         }
     }

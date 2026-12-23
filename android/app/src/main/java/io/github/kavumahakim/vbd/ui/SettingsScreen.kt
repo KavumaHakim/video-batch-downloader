@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Contrast
@@ -80,10 +81,33 @@ import io.github.kavumahakim.vbd.Ytdlp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import android.content.ActivityNotFoundException
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.rounded.SettingsBackupRestore
+import androidx.compose.material.icons.rounded.Upload
+import org.json.JSONException
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+
+private const val BACKUP_MAX = 20 * 1024 * 1024
+
+/** At most [max] bytes; InputStream.readNBytes needs a newer Android. */
+private fun InputStream.readNBytesCompat(max: Int): ByteArray {
+    val out = ByteArrayOutputStream()
+    val buffer = ByteArray(64 * 1024)
+    while (out.size() < max) {
+        val n = read(buffer, 0, minOf(buffer.size, max - out.size()))
+        if (n < 0) break
+        out.write(buffer, 0, n)
+    }
+    return out.toByteArray()
+}
 
 @OptIn(UnstableApi::class)
 @Composable
-fun SettingsScreen(snackbar: SnackbarHostState, onBack: () -> Unit, modifier: Modifier = Modifier) {
+fun SettingsScreen(snackbar: SnackbarHostState, onBack: () -> Unit, onOpenGuide: () -> Unit, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val s by SettingsStore.state.collectAsState()
@@ -105,6 +129,11 @@ fun SettingsScreen(snackbar: SnackbarHostState, onBack: () -> Unit, modifier: Mo
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                 .padding(top = inner.calculateTopPadding(), bottom = 24.dp),
         ) {
+            SettingsGroup("Help") {
+                SettingRow(Icons.AutoMirrored.Rounded.HelpOutline, "How to use the app",
+                    "Short guides to downloading, playing and lyrics", onClick = onOpenGuide)
+            }
+
             SettingsGroup("Appearance") {
                 ChoiceRow(
                     Icons.Rounded.DarkMode, "Theme",
@@ -248,7 +277,7 @@ fun SettingsScreen(snackbar: SnackbarHostState, onBack: () -> Unit, modifier: Mo
                 SwitchRow(Icons.Rounded.Radio, "Autoplay", "When the queue runs out, keep going with similar songs",
                     s.autoplay) { v -> set { it.copy(autoplay = v) } }
                 SettingRow(Icons.Rounded.History, "Clear listening history",
-                    "Resets Recently played, Quick picks and Mixes on Home",
+                    "Resets Recently played, Quick picks, Mixes and recommendations on Home",
                     onClick = { MusicStore.clearHistory(); say("Listening history cleared.") })
                 val qualities = Streams.Quality.entries.map { it.name to it.label }
                 ChoiceRow(
@@ -283,6 +312,47 @@ fun SettingsScreen(snackbar: SnackbarHostState, onBack: () -> Unit, modifier: Mo
                 )
             }
 
+            SettingsGroup("Backup") {
+                val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { to ->
+                    if (to != null) scope.launch {
+                        say(try {
+                            withContext(Dispatchers.IO) {
+                                val out = context.contentResolver.openOutputStream(to, "wt") ?: throw IOException("the file would not open")
+                                out.use { it.write(MusicStore.export().toByteArray()) }
+                            }
+                            "Playlists and likes saved."
+                        } catch (e: Exception) {
+                            "Couldn't save: ${e.message}"
+                        })
+                    }
+                }
+                val restore = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { from ->
+                    if (from != null) scope.launch {
+                        say(try {
+                            val added = withContext(Dispatchers.IO) {
+                                val input = context.contentResolver.openInputStream(from) ?: throw IOException("the file would not open")
+                                // A backup is far smaller; this is some other file picked by mistake.
+                                val bytes = input.use { it.readNBytesCompat(BACKUP_MAX + 1) }
+                                if (bytes.size > BACKUP_MAX) throw IOException("that file is not a backup from this app")
+                                MusicStore.restore(String(bytes)) { song ->
+                                    runCatching { context.contentResolver.openFileDescriptor(Uri.parse(song.pageUrl), "r")!!.close() }.isSuccess
+                                }
+                            }
+                            if (added == 0) "Everything in that backup is already here." else "Restored $added songs."
+                        } catch (_: JSONException) {
+                            "That file is not a backup from this app."
+                        } catch (e: Exception) {
+                            "Couldn't restore: ${e.message}"
+                        })
+                    }
+                }
+                fun open(launch: () -> Unit) = try { launch() } catch (_: ActivityNotFoundException) { say("This phone has no app for choosing files.") }
+                SettingRow(Icons.Rounded.Upload, "Save playlists and likes", "To a file you can keep or move to another phone",
+                    onClick = { open { export.launch("vbd-playlists.json") } })
+                SettingRow(Icons.Rounded.SettingsBackupRestore, "Restore playlists and likes", "Adds to what you have; nothing is replaced",
+                    onClick = { open { restore.launch(arrayOf("*/*")) } })
+            }
+
             SettingsGroup("yt-dlp") {
                 SwitchRow(Icons.Rounded.Autorenew, "Keep yt-dlp up to date", "Checks once a day when the app starts",
                     s.autoUpdate) { v -> set { it.copy(autoUpdate = v) } }
@@ -310,7 +380,7 @@ fun SettingsScreen(snackbar: SnackbarHostState, onBack: () -> Unit, modifier: Mo
             SettingsGroup("App updates") {
                 val updateState by AppUpdate.state.collectAsState()
                 SwitchRow(Icons.Rounded.Autorenew, "Check GitHub for new versions",
-                    "Once a day; nothing is installed without asking",
+                    "Notifies you when one is out; nothing is installed without asking",
                     s.checkAppUpdates) { v -> set { it.copy(checkAppUpdates = v) } }
                 val line = when (val st = updateState) {
                     AppUpdate.State.Checking -> "Checking…"
