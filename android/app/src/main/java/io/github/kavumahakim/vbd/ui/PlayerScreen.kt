@@ -66,6 +66,7 @@ import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
@@ -179,6 +180,7 @@ import io.github.kavumahakim.vbd.Streams
 import io.github.kavumahakim.vbd.Tracks
 import io.github.kavumahakim.vbd.Tv
 import io.github.kavumahakim.vbd.Ytdlp
+import io.github.kavumahakim.vbd.isTv
 import io.github.kavumahakim.vbd.toMediaItem
 import io.github.kavumahakim.vbd.toSong
 import kotlinx.coroutines.Dispatchers
@@ -257,7 +259,7 @@ data class PlayerUi(
                 pageUrl = page,
                 error = p.playerError?.let { e ->
                     val reasons = generateSequence(e as Throwable) { it.cause }.mapNotNull { it.message }.toList()
-                    if (mime == Tv.MIME) "This channel is off the air, or can't be watched from your country."
+                    if (mime == Tv.MIME) "Can't reach this channel. It may be off the air, closed to your country, or you may be offline."
                     else if (reasons.any(Ytdlp.TURNED_AWAY::containsMatchIn)) "YouTube is refusing this internet connection for now. " +
                         "Wait a while, or see if it works on another connection. Downloaded songs still play."
                     else reasons.lastOrNull() ?: e.errorCodeName
@@ -290,23 +292,29 @@ internal fun clock(ms: Long) = Ytdlp.formatDuration(ms / 1000.0).ifEmpty { "0:00
 
 // -------------------------------------------------------------- artwork
 
-/** Thumbnail from the web when the download had one, else a frame or cover from the file itself. */
+/**
+ * Thumbnail from the web when the download had one, else a frame or cover from the file itself.
+ * A TV channel's [logo] is shown whole instead of filling the space.
+ */
 @Composable
-fun Artwork(web: String, mediaUri: String, audio: Boolean, modifier: Modifier = Modifier, corner: Dp = 28.dp) {
+fun Artwork(web: String, mediaUri: String, audio: Boolean, modifier: Modifier = Modifier, corner: Dp = 28.dp, logo: Boolean = false) {
     val context = LocalContext.current
     val local by produceState<android.graphics.Bitmap?>(null, mediaUri, web) {
-        value = if (web.isEmpty() && mediaUri.isNotEmpty()) Library.thumbnail(context, Uri.parse(mediaUri), audio) else null
+        value = if (web.isEmpty() && mediaUri.isNotEmpty() && !logo) Library.thumbnail(context, Uri.parse(mediaUri), audio) else null
     }
+    var loaded by remember(web) { mutableStateOf(false) }
     Box(
         modifier.clip(RoundedCornerShape(corner)).background(MaterialTheme.colorScheme.secondaryContainer),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            if (audio) Icons.Rounded.MusicNote else Icons.Rounded.Movie, contentDescription = null,
+        // A logo doesn't cover the icon, so that goes once it is there.
+        if (!logo || !loaded) Icon(
+            if (logo) Icons.Rounded.LiveTv else if (audio) Icons.Rounded.MusicNote else Icons.Rounded.Movie, contentDescription = null,
             tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(48.dp),
         )
         when {
-            web.isNotEmpty() -> AsyncImage(web, null, contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize())
+            web.isNotEmpty() -> AsyncImage(web, null, contentScale = if (logo) ContentScale.Fit else ContentScale.Crop,
+                onSuccess = { loaded = true }, modifier = Modifier.matchParentSize().padding(if (logo) 6.dp else 0.dp))
             local != null -> Image(local!!.asImageBitmap(), null, contentScale = ContentScale.Crop,
                 modifier = Modifier.matchParentSize())
         }
@@ -325,7 +333,7 @@ fun MiniPlayer(player: Player?, ui: PlayerUi, onOpen: () -> Unit) {
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
     ) {
         Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Artwork(ui.artwork, ui.mediaUri, !ui.canVideo || ui.streaming, Modifier.size(48.dp), corner = 14.dp)
+            Artwork(ui.artwork, ui.mediaUri, !ui.canVideo || ui.streaming, Modifier.size(48.dp), corner = 14.dp, logo = ui.live)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(ui.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -398,7 +406,7 @@ fun PlayerScreen(player: Player, ui: PlayerUi, onClose: () -> Unit) {
     // The song being edited is held as it was: the player may move on meanwhile.
     var editing by remember { mutableStateOf<Pair<PlayerUi, String>?>(null) }
     var lyricsVersion by remember { mutableIntStateOf(0) }     // bumped when the user saves their own
-    val pager = rememberPagerState { 2 }
+    val pager = rememberPagerState { if (ui.live) 1 else 2 }     // a TV channel has no lyrics side
     val scope = rememberCoroutineScope()
     val turnTo = { page: Int -> scope.launch { pager.animateScrollToPage(page) }; Unit }
     val turnOver = { turnTo(1 - pager.currentPage) }
@@ -411,10 +419,10 @@ fun PlayerScreen(player: Player, ui: PlayerUi, onClose: () -> Unit) {
                 when {
                     page == 1 -> LyricsPanel(player, ui, lyricsVersion, Modifier.fillMaxSize()) { editing = ui to it }
                     videoMode && !ui.noPicture -> VideoPane(player, ui, onFullscreen = { fullscreen = true })
-                    else -> Artwork(ui.artwork, ui.mediaUri, audio = true, corner = 24.dp,
+                    else -> Artwork(ui.artwork, ui.mediaUri, audio = true, corner = 24.dp, logo = ui.live,
                         modifier = Modifier.padding(vertical = 8.dp).widthIn(max = 420.dp).aspectRatio(1f)
                             .shadow(16.dp, RoundedCornerShape(24.dp))
-                            .clickable(onClickLabel = "Show lyrics") { turnTo(1) })
+                            .clickable(enabled = !ui.live, onClickLabel = "Show lyrics") { turnTo(1) })
                 }
             }
         }
@@ -437,7 +445,7 @@ fun PlayerScreen(player: Player, ui: PlayerUi, onClose: () -> Unit) {
                     }
                 } else {
                     stage(Modifier.weight(1f).fillMaxWidth())
-                    PageDots(pager.currentPage, Modifier.align(Alignment.CenterHorizontally).padding(top = 12.dp))
+                    if (!ui.live) PageDots(pager.currentPage, Modifier.align(Alignment.CenterHorizontally).padding(top = 12.dp))
                     controls(Modifier.padding(horizontal = 24.dp).padding(bottom = 8.dp))
                 }
             }
@@ -537,7 +545,8 @@ private fun VideoPane(player: Player, ui: PlayerUi, onFullscreen: () -> Unit) {
             onRelease = { player.clearVideoTextureView(it) },
             modifier = Modifier.aspectRatio(ui.aspect),
         )
-        if (!ui.video) Artwork(ui.artwork, ui.mediaUri, audio = ui.streaming, corner = 0.dp, modifier = Modifier.matchParentSize())
+        if (!ui.video) Artwork(ui.artwork, ui.mediaUri, audio = ui.streaming, corner = 0.dp, logo = ui.live,
+            modifier = Modifier.matchParentSize())
         IconButton(
             onClick = onFullscreen,
             enabled = ui.video,
@@ -919,21 +928,23 @@ private fun Controls(
             }
         }
         Spacer(Modifier.height(12.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            ToggleIcon(Icons.Rounded.Shuffle, "Shuffle", ui.shuffle) { player.shuffleModeEnabled = !ui.shuffle }
-            ToggleIcon(
-                if (ui.repeat == Player.REPEAT_MODE_ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
-                when (ui.repeat) { Player.REPEAT_MODE_ONE -> "Repeat one"; Player.REPEAT_MODE_ALL -> "Repeat all"; else -> "Repeat" },
-                ui.repeat != Player.REPEAT_MODE_OFF,
-            ) {
-                player.repeatMode = when (ui.repeat) {
-                    Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
-                    Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
-                    else -> Player.REPEAT_MODE_OFF
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = if (ui.live) Arrangement.End else Arrangement.SpaceBetween) {
+            if (!ui.live) {
+                ToggleIcon(Icons.Rounded.Shuffle, "Shuffle", ui.shuffle) { player.shuffleModeEnabled = !ui.shuffle }
+                ToggleIcon(
+                    if (ui.repeat == Player.REPEAT_MODE_ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
+                    when (ui.repeat) { Player.REPEAT_MODE_ONE -> "Repeat one"; Player.REPEAT_MODE_ALL -> "Repeat all"; else -> "Repeat" },
+                    ui.repeat != Player.REPEAT_MODE_OFF,
+                ) {
+                    player.repeatMode = when (ui.repeat) {
+                        Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+                        Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+                        else -> Player.REPEAT_MODE_OFF
+                    }
                 }
+                SpeedButton(player, ui.speed)
+                ToggleIcon(Icons.Rounded.Lyrics, "Lyrics", lyricsShown, onLyrics)
             }
-            SpeedButton(player, ui.speed)
-            ToggleIcon(Icons.Rounded.Lyrics, "Lyrics", lyricsShown, onLyrics)
             IconButton(onClick = onQueue) { Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = "Queue") }
         }
     }
@@ -1004,7 +1015,7 @@ private fun QueueSheet(player: Player, ui: PlayerUi, onDismiss: () -> Unit) {
                     leadingContent = {
                         Box {
                             Artwork(meta.artworkUri?.toString().orEmpty(), item.mediaId, audio,
-                                Modifier.size(56.dp), corner = 14.dp)
+                                Modifier.size(56.dp), corner = 14.dp, logo = item.isTv)
                             if (current) {
                                 Box(Modifier.matchParentSize().clip(RoundedCornerShape(14.dp))
                                     .background(Color.Black.copy(alpha = 0.45f)), contentAlignment = Alignment.Center) {
@@ -1059,6 +1070,13 @@ private fun FullscreenVideo(player: Player, ui: PlayerUi, onExit: () -> Unit) {
                 Box(Modifier.align(Alignment.BottomCenter).padding(horizontal = 24.dp, vertical = 12.dp)) {
                     SeekBar(player, ui, onDark = true)
                 }
+            }
+        }
+        // Around the play button, and there without the controls too, so a picture that stops says why.
+        if (ui.buffering) CircularProgressIndicator(Modifier.align(Alignment.Center).size(82.dp), color = Color.White, strokeWidth = 3.dp)
+        if (ui.error.isNotEmpty()) {
+            Box(Modifier.align(Alignment.BottomCenter).padding(horizontal = 24.dp).padding(bottom = 64.dp).widthIn(max = 480.dp)) {
+                PlaybackError(player, ui.error)
             }
         }
     }

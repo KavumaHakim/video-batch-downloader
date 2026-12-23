@@ -1,6 +1,5 @@
 package io.github.kavumahakim.vbd.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -48,11 +47,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import io.github.kavumahakim.vbd.PlayerConnection
 import io.github.kavumahakim.vbd.SettingsStore
 import io.github.kavumahakim.vbd.Tv
@@ -150,16 +147,7 @@ private fun ChannelRow(channel: TvChannel, onClick: () -> Unit) {
     ListItem(
         modifier = Modifier.clip(RoundedCornerShape(16.dp)).clickable(onClick = onClick),
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        leadingContent = {
-            var loaded by remember(channel.logo) { mutableStateOf(false) }
-            Box(Modifier.size(56.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.secondaryContainer),
-                contentAlignment = Alignment.Center) {
-                if (!loaded) Icon(Icons.Rounded.LiveTv, null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
-                // Logos are wide or tall, so all of one is shown instead of filling the square.
-                if (channel.logo.isNotEmpty()) AsyncImage(channel.logo, null, Modifier.matchParentSize().padding(6.dp),
-                    contentScale = ContentScale.Fit, onSuccess = { loaded = true })
-            }
-        },
+        leadingContent = { Artwork(channel.logo, "", audio = false, modifier = Modifier.size(56.dp), corner = 12.dp, logo = true) },
         headlineContent = { Text(channel.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = if (channel.detail.isEmpty()) null else {
             { Text(channel.detail, maxLines = 1, overflow = TextOverflow.Ellipsis) }

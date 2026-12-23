@@ -276,7 +276,7 @@ internal fun DrawScope.drawSeek(style: String, f: SeekFrame) {
 @Composable
 internal fun SeekBar(player: Player, ui: PlayerUi, onDark: Boolean = false) {
     if (ui.live) {
-        Text("Live", style = MaterialTheme.typography.labelLarge,
+        if (ui.error.isEmpty()) Text("Live", style = MaterialTheme.typography.labelLarge,
             color = if (onDark) Color.White else MaterialTheme.colorScheme.primary)
         return
     }
