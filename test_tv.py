@@ -49,8 +49,14 @@ https://live.example/no-entry.m3u8
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
+    down = False            # the connection is lost: nobody answers
+
     def log_message(self, *_args) -> None:
         pass
+
+    def do_GET(self) -> None:
+        if not QuietHandler.down:
+            super().do_GET()
 
 
 class TvTest(unittest.TestCase):
@@ -65,6 +71,15 @@ class TvTest(unittest.TestCase):
             self.app.processEvents()
             time.sleep(0.01)
 
+    def serve(self) -> tuple[str, str]:
+        """A folder to put a channel in, and where it is served."""
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(folder.cleanup)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=folder.name))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return folder.name, f"http://127.0.0.1:{server.server_port}"
+
     def test_list(self) -> None:
         self.assertEqual(tv.parse(LIST), [
             tv.Channel("BBS TV (Uganda)", "https://bbstv.ug/hls/ch01/index.m3u8", "General", "https://i.imgur.com/a.png", "Uganda · General"),
@@ -73,8 +88,14 @@ class TvTest(unittest.TestCase):
             tv.Channel("HRT 1", "https://live.example/hrt.m3u8", "Croatia", "", "Croatia · Croatia · Geo-blocked"),
         ])
         self.assertEqual(tv.parse(LIST, "ug")[0].detail, "General", "its own country goes without saying")
-        with patch.object(tv, "urlopen", lambda *_args, **_kw: io.BytesIO(LIST.encode())):
+        self.assertEqual([c.detail for c in tv.parse(LIST, "general")[:2]], ["Uganda", "Uganda · Music · 480p · Not 24/7"],
+                         "nor does its own category")
+        self.addCleanup(tv._free_tv.cache_clear)
+        with patch.object(tv, "urlopen", side_effect=[OSError("offline"), io.BytesIO(LIST.encode())]) as asked:
+            self.assertRaises(OSError, tv.fetch, "freetv/Croatia")
             self.assertEqual([(c.name, c.detail) for c in tv.fetch("freetv/Croatia")], [("HRT 1", "Geo-blocked")])
+            self.assertEqual(tv.fetch("freetv/Kenya"), [])
+            self.assertEqual(asked.call_count, 2, "one file has every group, but a failure is asked for again")
         self.assertEqual(tv.parse("<html>not a list</html>"), [])
 
     def test_page(self) -> None:
@@ -116,18 +137,13 @@ class TvTest(unittest.TestCase):
 
     @unittest.skipUnless(FFMPEG, "needs FFmpeg")
     def test_live_channel(self) -> None:
-        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.addCleanup(folder.cleanup)
+        folder, at = self.serve()
         # Two qualities, the small one first, as channels often list them.
         subprocess.run([FFMPEG, "-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=640x360:r=25:d=3",
                         "-f", "lavfi", "-i", "sine=d=3", "-filter_complex", "[0:v]split[a][b];[a]scale=320:180[small]",
                         "-map", "[small]", "-map", "1:a", "-map", "[b]", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                         "-g", "25", "-c:a", "aac", "-hls_time", "1", "-hls_list_size", "0", "-master_pl_name", "tv.m3u8",
-                        "-var_stream_map", "v:0,a:0 v:1,a:1", "quality_%v.m3u8"], check=True, cwd=folder.name)
-        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=folder.name))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.shutdown)
-        at = f"http://127.0.0.1:{server.server_port}"
+                        "-var_stream_map", "v:0,a:0 v:1,a:1", "quality_%v.m3u8"], check=True, cwd=folder)
         # With an equalizer on, a song would have a changed version made of all of it, which a channel has no end to.
         window = player.PlayerWindow(LOG, volume=0, ffmpeg_locator=lambda: FFMPEG, equalizer="6,0,0,0,6")
         self.addCleanup(window.shutdown)
@@ -152,6 +168,74 @@ class TvTest(unittest.TestCase):
         for _ in range(20):
             self.app.processEvents()
         self.assertEqual((window.art.message, window.current), (player.OFF_AIR, gone))
+        self.assertEqual(window.items, [gone, window.items[1]], "the channel before it left the queue")
+
+    @unittest.skipUnless(FFMPEG, "needs FFmpeg")
+    def test_channel_paused_and_lost(self) -> None:
+        folder, at = self.serve()
+        subprocess.run([FFMPEG, "-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=d=3", "song.wav"], check=True, cwd=folder)
+        # Sent as it is made, and only its last three seconds are kept, as a real channel is.
+        sender = subprocess.Popen([FFMPEG, "-y", "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc=s=320x180:r=25",
+                                   "-re", "-f", "lavfi", "-i", "sine", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                                   "-g", "25", "-c:a", "aac", "-t", "120", "-f", "hls", "-hls_time", "1", "-hls_list_size", "3",
+                                   "-hls_flags", "delete_segments", "tv.m3u8"], cwd=folder)
+        self.addCleanup(sender.wait)
+        self.addCleanup(sender.kill)
+        self.addCleanup(setattr, QuietHandler, "down", False)
+        self.wait(lambda: os.path.exists(os.path.join(folder, "tv2.ts")))
+        window = player.PlayerWindow(LOG, volume=0, ffmpeg_locator=lambda: FFMPEG)
+        self.addCleanup(window.shutdown)
+
+        def on_air() -> bool:
+            return window.player.playbackState() == PLAYING and window.stack.currentWidget() is window.video
+
+        song = PlayItem(title="Song", path=os.path.join(folder, "song.wav"))
+        channel = PlayItem(title="Channel", page_url=f"{at}/tv.m3u8", live=True)
+        window.set_speed(2.0)
+        window.play_items([song, channel])
+        window.next()
+        self.wait(on_air)
+        self.assertEqual(window.player.playbackRate(), 1.0, "a channel can't run ahead of itself")
+        self.assertTrue(window.speed_btn.isHidden())
+        self.assertFalse(window.back_btn.isEnabled() or window.fwd_btn.isEnabled())
+
+        window.pause()
+        window.play()
+        self.assertEqual(window.art.message, "Connecting to the channel…", "joined where it is now, not where it was")
+        self.wait(on_air)
+
+        window._stall_timer.start(1)
+        self.wait(lambda: window.art.message == "Connecting to the channel…")       # its picture stopped moving
+        window._stall_timer.setInterval(10_000)
+        self.wait(lambda: window.player.position() > 5500, 40)
+        QuietHandler.down = True
+        self.wait(lambda: window.art.message.startswith("Connection lost"))
+        QuietHandler.down = False
+        self.wait(on_air)
+
+        window._rejoins_left = 1
+        window._error(player.QMediaPlayer.Error.NetworkError, "lost again")
+        self.assertTrue(window._rejoin_timer.isActive())
+        window.close()
+        self.assertFalse(window._rejoin_timer.isActive(), "nothing starts behind a closed window")
+
+        window.play()
+        self.wait(lambda: on_air() and window.player.position() > 3500)
+        window.previous()
+        self.assertEqual((window.current, window.items), (song, [song]), "back to the song, and the channel is not left behind it")
+        self.assertEqual(window.player.playbackRate(), 2.0)
+        self.assertFalse(window.speed_btn.isHidden())
+
+    @unittest.skipUnless(FFMPEG, "needs FFmpeg")
+    def test_channel_without_a_picture(self) -> None:
+        folder, at = self.serve()
+        subprocess.run([FFMPEG, "-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=d=6", "-c:a", "aac",
+                        "-hls_list_size", "0", "radio.m3u8"], check=True, cwd=folder)
+        window = player.PlayerWindow(LOG, volume=0, ffmpeg_locator=lambda: FFMPEG)
+        self.addCleanup(window.shutdown)
+        window.play_items([PlayItem(title="Radio", page_url=f"{at}/radio.m3u8", live=True)])
+        self.wait(lambda: window.player.position() > 500)
+        self.assertEqual((window.art.message, window.art.message_is_error), ("This channel has sound only.", False))
 
 
 if __name__ == "__main__":

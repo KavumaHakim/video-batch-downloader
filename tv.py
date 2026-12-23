@@ -6,6 +6,7 @@ The Android app's Tv.kt does the same.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import re
@@ -55,6 +56,7 @@ class Channel:
 def parse(text: str, home: str = "") -> list[Channel]:
     """The channels of an M3U list that the player can open. What they all share, home, goes without saying."""
     channels = []
+    unsaid = ("", "undefined", home.lower())
     entry = None
     for line in map(str.strip, text.splitlines()):
         if line.startswith("#EXTINF"):
@@ -73,20 +75,29 @@ def parse(text: str, home: str = "") -> list[Channel]:
             group = about.get("group-title", "")
             code = _COUNTRY.search(about.get("tvg-id", ""))
             country = LISTS["countries"].get(code[1], "") if code and code[1] != home else ""
-            detail = " · ".join(part.replace(";", ", ") for part in
-                                (country, group, quality, note or ("Geo-blocked" if "Ⓖ" in marks[0] else ""))
-                                if part and part not in ("Undefined", home))
+            groups = ", ".join(part for part in group.split(";") if part.lower() not in unsaid)
+            detail = " · ".join(part for part in (country, groups, quality, note or ("Geo-blocked" if "Ⓖ" in marks[0] else ""))
+                                if part and part.lower() not in unsaid)
             channels.append(Channel(name, line, group, about.get("tvg-logo", ""), detail))
     return channels
+
+
+def _read(url: str) -> str:
+    with urlopen(url, timeout=TIMEOUT) as response:
+        return response.read().decode("utf-8", "replace")
+
+
+# Free-TV's groups are all in one file, so it is kept until the app closes. A failure is not kept.
+_free_tv = functools.cache(lambda: _read(FREE_TV))
 
 
 def fetch(path: str) -> list[Channel]:
     """The channels of a list such as "countries/ug", or of a group in Free-TV's only one, such as "freetv/News"."""
     kind, _, name = path.partition("/")
     try:
-        with urlopen(FREE_TV if kind == "freetv" else LIST_URL.format(path), timeout=TIMEOUT) as response:
-            channels = parse(response.read().decode("utf-8", "replace"), name)
-            return [c for c in channels if c.group == name] if kind == "freetv" else channels
+        if kind == "freetv":
+            return [c for c in parse(_free_tv(), name) if c.group == name]
+        return parse(_read(LIST_URL.format(path)), name)
     except HTTPError as exc:
         if exc.code == 404:
             return []               # its last channel is gone
@@ -139,6 +150,7 @@ class TvPage(QWidget):
         layout.addWidget(self.status)
         self.list = QListWidget()
         self.list.setObjectName("plain")
+        self.list.setUniformItemSizes(True)     # or each letter typed measures thousands of rows again
         self.list.setAccessibleName("Channels")
         self.list.itemActivated.connect(self._play)
         layout.addWidget(self.list, 1)

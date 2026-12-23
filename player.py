@@ -72,7 +72,9 @@ KARAOKE_MAX_VOICE = 50      # percent of the singer the slider can keep
 VIDEO_ID = re.compile(r"(?:[?&]v=|youtu\.be/|/shorts/)([\w-]{11})")
 
 
-OFF_AIR = "This channel is off the air, or can't be watched from your country."
+OFF_AIR = "Can't reach this channel. It may be off the air or blocked here, or you're offline."
+# A channel that was playing is joined again after 2, 4, 8 and 16 seconds.
+REJOINS = 4
 
 
 def video_id(url: str) -> str:
@@ -478,6 +480,7 @@ class ArtView(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.pixmap: QPixmap | None = None
+        self.whole = False          # a TV channel's logo: shown whole instead of filling the square
         self.title = ""
         self.subtitle = ""
         self.message = ""
@@ -554,7 +557,12 @@ class ArtView(QWidget):
         if self.title or self.message:
             path = QPainterPath()
             path.addRoundedRect(QRectF(art), 14, 14)
-            if self.pixmap is not None and not self.pixmap.isNull():
+            if self.whole and self.pixmap is not None and not self.pixmap.isNull():
+                painter.fillPath(path, QBrush(QColor("#161b22")))
+                logo = self.pixmap.scaled(art.size() * 0.84, Qt.AspectRatioMode.KeepAspectRatio,
+                                          Qt.TransformationMode.SmoothTransformation)
+                painter.drawPixmap(art.center() - logo.rect().center(), logo)
+            elif self.pixmap is not None and not self.pixmap.isNull():
                 # Fill the square: centre-crop whatever shape the artwork is.
                 scaled = self.pixmap.scaled(art.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                                             Qt.TransformationMode.SmoothTransformation)
@@ -690,6 +698,14 @@ class PlayerWindow(QWidget):
         self._skip_timer.setSingleShot(True)
         self._skip_timer.setInterval(2500)
         self._skip_timer.timeout.connect(self._skip_broken)
+        self._rejoins_left = 0                  # for a channel that was playing and stopped
+        self._rejoin_timer = QTimer(self)
+        self._rejoin_timer.setSingleShot(True)
+        self._rejoin_timer.timeout.connect(self._rejoin)
+        self._stall_timer = QTimer(self)        # started again each time a channel moves on
+        self._stall_timer.setSingleShot(True)
+        self._stall_timer.setInterval(10_000)
+        self._stall_timer.timeout.connect(self._stalled)
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.setInterval(CONTROLS_HIDE_MS)
@@ -820,6 +836,7 @@ class PlayerWindow(QWidget):
         self.download_btn.clicked.connect(self._download_current)
         self.shuffle_btn = self._icon_button("shuffle", "Shuffle: off (S)", checkable=True)
         self.shuffle_btn.toggled.connect(self._set_shuffle)
+        self.speed_btn = self._text_button(speed_label(1.0), "Playback speed")
         self.radio_btn = self._icon_button("radio", "", checkable=True)
         self.radio_btn.setChecked(self.autoplay)
         self.radio_btn.toggled.connect(self._set_autoplay)
@@ -833,7 +850,6 @@ class PlayerWindow(QWidget):
         self.karaoke_btn = self._text_button("Karaoke", "Turn the singing down and show big lyrics (R)")
         self.karaoke_btn.setCheckable(True)
         self.karaoke_btn.toggled.connect(self._set_karaoke)
-        self.speed_btn = self._text_button(speed_label(1.0), "Playback speed")
         self.sound_btn = self._text_button("Sound", "Key and equalizer (E)")
         self.sound_btn.clicked.connect(lambda: self.sound_panel.open_over(self.sound_btn))
         self.sound_panel = SoundPanel(self, self._gains)
@@ -1133,19 +1149,32 @@ class PlayerWindow(QWidget):
                 self.enqueue(items)
 
     # ------------------------------------------------------------ playback
+    @property
+    def _live(self) -> bool:
+        """A TV channel is on: there is nothing to move through, speed up or download."""
+        return self.current is not None and self.current.live
+
     def play_index(self, index: int) -> None:
         if not 0 <= index < len(self.items):
             return
         item = self.items[index]
         # What was being prepared for this very item is still wanted.
         self.stop(keep_karaoke=self._karaoke_maker is not None and self._karaoke_maker.want == self._karaoke_want(item))
-        self.current = item
+        before, self.current = self.current, item
+        if before is not item:
+            self._rejoins_left = 0
+        if before is not None and before.live and before is not item and before in self.items:
+            # It never ends, so left in the queue it would stop the music for good when its turn came.
+            self.items.remove(before)
+            index = self.items.index(item)
+            self._refresh_queue()
         self._restyle_queue()
         self.queue.setCurrentRow(index)
         self.setWindowTitle(f"{item.title} — Player")
         self.now_title.setText(item.title)
         self.now_sub.setText(self._describe(item))
         self.art.glyph = self._glyph("music" if item.is_audio else "video")
+        self.art.whole = item.live
         self.art.show_item(item.title, self._describe(item), self._thumb_for(item))
         self.art.set_message("")
         self._duration_changed(0)       # until it is known; a live channel has none
@@ -1250,7 +1279,7 @@ class PlayerWindow(QWidget):
 
     def _load(self, source: QUrl, audio: QUrl | None = None) -> None:
         self._want_play = True
-        self.player.setPlaybackRate(self.rate)
+        self.player.setPlaybackRate(1.0 if self._live else self.rate)     # a channel can't run ahead of itself
         self.companion.setPlaybackRate(self.rate)
         self._companion_active = audio is not None
         if audio is not None:
@@ -1271,18 +1300,22 @@ class PlayerWindow(QWidget):
         if self._companion_active and not self._ready(self.companion):
             return
         self._want_play = False
-        self.play()
+        self._start()
 
     def play(self) -> None:
         if self.current is None and self.items:
             self.play_index(0)
             return
-        if self.player.source().isEmpty() or (self.current.live and self.art.message_is_error):
+        # A channel has moved on since it was paused or lost, so it is joined again where it is now.
+        if self.player.source().isEmpty() or self._live:
             if self.current is not None:
                 self.play_index(self.items.index(self.current) if self.current in self.items else 0)
             return
         if self.player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia:
             self._seek_to(0)
+        self._start()
+
+    def _start(self) -> None:
         self.player.play()
         if self._companion_active:
             self.companion.setPosition(self.player.position())
@@ -1290,6 +1323,10 @@ class PlayerWindow(QWidget):
             self._sync_timer.start()
 
     def pause(self) -> None:
+        if self._rejoin_timer.isActive():       # a lost channel: nothing plays, so give up on it
+            self.stop()
+            self.art.set_message("")
+            return
         self.player.pause()
         if self._companion_active:
             self.companion.pause()
@@ -1305,9 +1342,11 @@ class PlayerWindow(QWidget):
         self._token += 1            # a stream still resolving is no longer wanted
         self._want_play = False
         self._skip_timer.stop()
+        self._rejoin_timer.stop()
         self._sync_timer.stop()
         self.player.stop()
         self.player.setSource(QUrl())
+        self._stall_timer.stop()        # after the line above, which moves the position
         self.companion.stop()
         self.companion.setSource(QUrl())
         self.companion.setPlaybackRate(1.0)
@@ -1358,7 +1397,7 @@ class PlayerWindow(QWidget):
 
     def previous(self) -> None:
         # Like most players: back to the start first, then the previous item.
-        if self.player.position() > 3000 or self.current not in self.items:
+        if (self.player.position() > 3000 and not self._live) or self.current not in self.items:
             self._seek_to(0)
             return
         index = self._neighbour(-1)
@@ -1414,11 +1453,13 @@ class PlayerWindow(QWidget):
 
     # ---------------------------------------------------------- feedback
     def _status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
-        if status == QMediaPlayer.MediaStatus.LoadedMedia and self.current is not None and self.current.live:
+        if status == QMediaPlayer.MediaStatus.LoadedMedia and self._live:
             self._pick_quality()
         if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
             self._choose_stage()        # whether there is a picture is only certain now
             self._maybe_start()
+            if self.art.message and not self.art.message_is_error:
+                self.art.set_message("")
             self._check_picture()
             if (status == QMediaPlayer.MediaStatus.BufferedMedia and self.current is not None
                     and self._announced is not self.current
@@ -1427,13 +1468,10 @@ class PlayerWindow(QWidget):
                 self.logger.info("Playing %s (%s, %s)", self.current.path or self.current.page_url,
                                  "video" if self.player.hasVideo() else "audio only",
                                  "separate audio stream" if self._companion_active else "single source")
-            if self.art.message and not self.art.message_is_error:
-                self.art.set_message("")
         elif status == QMediaPlayer.MediaStatus.EndOfMedia:
             self._finished()
-        elif status == QMediaPlayer.MediaStatus.InvalidMedia:
-            self.art.set_message(OFF_AIR if self.current is not None and self.current.live
-                                 else "This file can't be played.", error=True)
+        elif status == QMediaPlayer.MediaStatus.InvalidMedia and not self._rejoin_timer.isActive():
+            self.art.set_message(OFF_AIR if self._live else "This file can't be played.", error=True)
             self.stack.setCurrentWidget(self.art)
         self._update_controls()
 
@@ -1464,6 +1502,9 @@ class PlayerWindow(QWidget):
         """Explain a picture that did not come, when probing could not foresee it."""
         item = self.current
         if item is None or item.is_audio or item.codec or self.player.hasVideo():
+            return
+        if item.live:
+            self.art.set_message("This channel has sound only.")
             return
         if item.is_stream:
             if item.has_video:
@@ -1553,7 +1594,9 @@ class PlayerWindow(QWidget):
         self._sync_timer.stop()
         if self._companion_active:
             self.companion.pause()
-        if self.current is not None and self.current.live:
+        if self._live:
+            if self.player.duration() > 0:
+                self._rejoins_left = 0      # its list came to an end, rather than being cut off
             self._error(QMediaPlayer.Error.NoError, "the channel stopped sending")
             return
         if self._sleep_after_song:
@@ -1574,11 +1617,24 @@ class PlayerWindow(QWidget):
         self.logger.warning("Player error on %s: %s", item.path or item.page_url if item else "?", message)
         if item is not None and item.is_stream:
             item.forget_stream()        # an expired link is the usual cause; fetch afresh next time
-        self.art.set_message(OFF_AIR if item is not None and item.live
-                             else f"Playback failed: {message}" if message else "Playback failed.", error=True)
+        if self._live and self._rejoins_left:
+            self.art.set_message("Connection lost. Connecting again…")
+            self._rejoin_timer.start(2000 << (REJOINS - self._rejoins_left))
+        else:
+            self.art.set_message(OFF_AIR if self._live
+                                 else f"Playback failed: {message}" if message else "Playback failed.", error=True)
+            self._skip_timer.start()
         self.stack.setCurrentWidget(self.art)
         self._update_controls()
-        self._skip_timer.start()
+
+    def _rejoin(self) -> None:
+        self._rejoins_left -= 1
+        self.play()
+
+    def _stalled(self) -> None:
+        """A slow connection missed some of the channel, and Qt shows a still picture for as long as that was."""
+        if self._live and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.play()
 
     def _companion_error(self, _error: QMediaPlayer.Error, message: str) -> None:
         self.logger.warning("Player audio error: %s", message)
@@ -1594,6 +1650,10 @@ class PlayerWindow(QWidget):
     def _position_changed(self, position: int) -> None:
         if position > 1000:
             self._failed_in_a_row = 0       # it did play for a while
+        if self._live:
+            self._stall_timer.start()
+            if position > 5000:
+                self._rejoins_left = REJOINS
         if not self.seek.isSliderDown():
             self.seek.setValue(position)
             self.time_label.setText(format_clock(position))
@@ -1607,7 +1667,7 @@ class PlayerWindow(QWidget):
 
     def _duration_changed(self, duration: int) -> None:
         self.seek.setRange(0, max(0, duration))
-        self.length_label.setText("Live" if self.current is not None and self.current.live else format_clock(duration))
+        self.length_label.setText("Live" if self._live else format_clock(duration))
         if duration > 0 and not self._karaoke_playing:
             self._make_karaoke()        # waits for the length of a stream that didn't give one
 
@@ -1926,11 +1986,12 @@ class PlayerWindow(QWidget):
         self.play_btn.setText(self._glyph("pause" if playing else "play"))
         self.play_btn.setEnabled(bool(self.items))
         index = self.items.index(self.current) if self.current in self.items else -1
-        self.prev_btn.setEnabled(index >= 0)
+        self.prev_btn.setEnabled(index >= 0 and (not self._live or self._neighbour(-1) >= 0))
         self.next_btn.setEnabled(0 <= index and (self._neighbour(1) >= 0 or self._can_autoplay()))
-        self.back_btn.setEnabled(index >= 0)
-        self.fwd_btn.setEnabled(index >= 0)
-        streaming = self.current is not None and self.current.is_stream and not self.current.live
+        self.back_btn.setEnabled(index >= 0 and not self._live)
+        self.fwd_btn.setEnabled(index >= 0 and not self._live)
+        self.speed_btn.setVisible(not self._live)
+        streaming = self.current is not None and self.current.is_stream and not self._live
         self.download_btn.setVisible(streaming)
         self.seek.setEnabled(self.player.isSeekable())
         if self.isFullScreen() and not playing:
@@ -2004,7 +2065,8 @@ class PlayerWindow(QWidget):
 
     def set_speed(self, rate: float) -> None:
         self.rate = rate
-        self.player.setPlaybackRate(rate)
+        if not self._live:
+            self.player.setPlaybackRate(rate)
         if self._companion_active:
             self.companion.setPlaybackRate(rate)
         self.speed_btn.setText(speed_label(rate))
@@ -2163,7 +2225,8 @@ class PlayerWindow(QWidget):
 
     def closeEvent(self, event: Any) -> None:
         # Closing the window stops the sound; the queue stays for next time.
-        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+        self._want_play = False         # nor does what is still loading start behind a closed window
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState or self._rejoin_timer.isActive():
             self.pause()
         if self.isFullScreen():
             self._leave_fullscreen()

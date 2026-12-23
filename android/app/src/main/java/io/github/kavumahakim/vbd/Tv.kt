@@ -48,6 +48,8 @@ object Tv {
     private val NAME = Regex("""(.*?)(?: \((\d+[pi])\))?(?: \[(.+)\])?""")
 
     @Volatile private var lists: Map<String, Map<String, String>>? = null
+    /** Free-TV's groups are all in one file, so it is kept until the app closes. */
+    @Volatile private var freeTv: String? = null
 
     /** The names of the lists of each kind by code: "countries" → "ug" → "Uganda". The file is shared with the desktop app. */
     fun lists(context: Context): Map<String, Map<String, String>> = lists
@@ -78,17 +80,24 @@ object Tv {
 
     /** The channels of a list such as "countries/ug", or of a group in Free-TV's only one, such as "freetv/News". */
     suspend fun channels(context: Context, path: String): List<TvChannel> = withContext(Dispatchers.IO) {
-        val kind = path.substringBefore('/')
         val name = path.substringAfter('/')
-        val free = kind == "freetv"
-        val connection = URL(if (free) FREE_TV else "$LISTS_AT$path.m3u").openConnection() as HttpURLConnection
+        val countries = lists(context).getValue("countries")
+        if (path.startsWith("freetv/")) {
+            val all = freeTv ?: read(FREE_TV).also { if (it.isNotEmpty()) freeTv = it }
+            parse(all, countries, name).filter { it.group == name }
+        } else {
+            parse(read("$LISTS_AT$path.m3u"), countries, name)
+        }
+    }
+
+    private fun read(address: String): String {
+        val connection = URL(address).openConnection() as HttpURLConnection
         connection.connectTimeout = 10_000
         connection.readTimeout = 20_000
         try {
-            when (connection.responseCode) {
-                404 -> emptyList()      // its last channel is gone
-                in 200..299 -> parse(connection.inputStream.bufferedReader().readText(), lists(context).getValue("countries"), name)
-                    .filter { !free || it.group == name }
+            return when (connection.responseCode) {
+                404 -> ""               // its last channel is gone
+                in 200..299 -> connection.inputStream.bufferedReader().readText()
                 else -> throw IOException("HTTP ${connection.responseCode}")
             }
         } finally {
@@ -99,6 +108,7 @@ object Tv {
     /** The channels of an M3U list that the player can open. What they all share, [home], goes without saying. */
     internal fun parse(text: String, countries: Map<String, String>, home: String = ""): List<TvChannel> {
         val channels = mutableListOf<TvChannel>()
+        val unsaid = setOf("", "undefined", home.lowercase(Locale.ROOT))
         var entry: MatchResult? = null
         for (raw in text.lineSequence()) {
             val line = raw.trim()
@@ -116,8 +126,9 @@ object Tv {
             val group = about["group-title"].orEmpty()
             val code = COUNTRY.find(about["tvg-id"].orEmpty())?.groupValues?.get(1)
             val country = if (code == home) "" else countries[code].orEmpty()
-            val detail = listOf(country, group, quality, note.ifEmpty { if ('Ⓖ' in marks) "Geo-blocked" else "" })
-                .filter { it.isNotEmpty() && it != "Undefined" && it != home }.joinToString(" · ") { it.replace(";", ", ") }
+            val groups = group.split(';').filter { it.lowercase(Locale.ROOT) !in unsaid }.joinToString(", ")
+            val detail = listOf(country, groups, quality, note.ifEmpty { if ('Ⓖ' in marks) "Geo-blocked" else "" })
+                .filter { it.lowercase(Locale.ROOT) !in unsaid }.joinToString(" · ")
             val headers = listOf("http-user-agent" to "User-Agent", "http-referrer" to "Referer")
                 .mapNotNull { (key, header) -> about[key]?.let { header to it } }.toMap()
             channels += TvChannel(name, line, group, about["tvg-logo"].orEmpty(), detail, headers)

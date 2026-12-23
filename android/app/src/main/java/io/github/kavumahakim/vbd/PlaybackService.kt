@@ -35,6 +35,7 @@ import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
 import androidx.media3.session.LibraryResult
@@ -193,6 +194,10 @@ class PlaybackService : MediaLibraryService() {
     private val main = Handler(Looper.getMainLooper())
     /** Streamed videos whose picture would not play: they go on as sound only. */
     private val soundOnly = mutableSetOf<String>()
+    /** TV channels that turned out to be one endless stream instead of a list of short pieces. */
+    private val plainStreams = mutableSetOf<String>()
+    /** What is chosen now has played: a channel that stops is only joined again if so. */
+    private var played = false
     /** Songs already given a fresh link after a 403, so one bad song cannot loop. */
     private val relinked = mutableSetOf<String>()
     /** The wait before trying again on a bad connection, and how many there have been in a row. */
@@ -252,10 +257,16 @@ class PlaybackService : MediaLibraryService() {
         player.addListener(object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 retries = 0
+                played = false
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) failed = 0      // the last one played to its end
                 // A song that failed leaves the player stopped, so another one chosen after it has to start it again.
                 retry?.cancel()
                 if (player.playerError != null) player.prepare()
+                if (mediaItem?.isTv == true) {
+                    // Left over from a song, and the player has no buttons for them on a channel.
+                    Karaoke.on.value = false
+                    player.setPlaybackSpeed(1f)
+                }
                 prefetchAhead(player)
                 // A new song counts once it actually plays: restoring a queue
                 // or queueing music paused is not listening to it.
@@ -276,6 +287,7 @@ class PlaybackService : MediaLibraryService() {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
                     retries = 0
+                    played = true
                     prefetchAhead(player)
                 }
                 if (playbackState == Player.STATE_ENDED) songEnded()
@@ -391,7 +403,8 @@ class PlaybackService : MediaLibraryService() {
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(20_000)
             .setDefaultRequestProperties(headers.keySet().associateWith { headers.getString(it).orEmpty() })
-        return HlsMediaSource.Factory(http).createMediaSource(item)
+        val sources = if (item.mediaId in plainStreams) ProgressiveMediaSource.Factory(http) else HlsMediaSource.Factory(http)
+        return sources.createMediaSource(item)
     }
 
     /** The service is open to every app, but the user's playlists are only for this one, the car and the system. */
@@ -488,15 +501,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun recover(player: ExoPlayer, error: PlaybackException) {
         val item = player.currentMediaItem ?: return
-        if (item.isTv) {
-            // Paused for too long, the channel has moved on: join it where it is now. For the rest, the player
-            // screen says it is off the air, as what follows in the queue was not asked for.
-            if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
-                player.seekToDefaultPosition()
-                player.prepare()
-            }
-            return
-        }
+        if (item.isTv) return recoverChannel(player, item, error)
         val page = Streams.pageUrlOf(item.mediaId) ?: return skip(player, item, error)   // a file, perhaps moved or deleted
         val http = generateSequence(error as Throwable) { it.cause }
             .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
@@ -509,17 +514,7 @@ class PlaybackService : MediaLibraryService() {
         }
         val onlyPicture = wantsPicture(page) && generateSequence(error as Throwable) { it.cause }.any { it is Streams.NoPicture }
         val turnedAway = says(error, Ytdlp.TURNED_AWAY)
-        if (!onlyPicture && (isNetworkTrouble(error) || turnedAway)) {
-            retry?.cancel()
-            // Out of tries, the player screen keeps showing the error with its Try again button.
-            if (retries < (if (turnedAway) TURNED_AWAY_RETRIES else NETWORK_RETRIES)) retry = scope.launch {
-                delay(if (turnedAway) TURNED_AWAY_WAIT_MS else 2_000L shl retries)
-                retries++
-                // Not after Try again or a new queue; prepare alone leaves a paused song paused.
-                if (player.playerError != null) player.prepare()
-            }
-            return
-        }
+        if (!onlyPicture && (isNetworkTrouble(error) || turnedAway)) return retryLater(player, turnedAway)
         // The picture may be what failed: try the song again with sound only before skipping it.
         if (wantsPicture(page)) {
             soundOnly += page
@@ -531,6 +526,41 @@ class PlaybackService : MediaLibraryService() {
             return
         }
         skip(player, item, error)
+    }
+
+    /**
+     * A channel is joined again where that can help. For the rest, the player screen says it can't be
+     * reached, as what follows in the queue was not asked for.
+     */
+    private fun recoverChannel(player: ExoPlayer, item: MediaItem, error: PlaybackException) {
+        when {
+            // Paused for too long, the channel has moved on: join it where it is now.
+            error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW -> {
+                player.seekToDefaultPosition()
+                player.prepare()
+            }
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED && plainStreams.add(item.mediaId) -> {
+                val items = (0 until player.mediaItemCount).map(player::getMediaItemAt)
+                player.setMediaItems(items, player.currentMediaItemIndex, C.TIME_UNSET)
+                player.prepare()
+            }
+            // Neither: perhaps a Wi-Fi's sign-in page. Chosen again, it is tried as a list again.
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED -> plainStreams -= item.mediaId
+            // 2xxx are the errors of the connection.
+            played && error.errorCode in 2000..2999 -> retryLater(player)
+        }
+    }
+
+    /** Tries again after a wait. Out of tries, the player screen keeps showing the error with its Try again button. */
+    private fun retryLater(player: ExoPlayer, turnedAway: Boolean = false) {
+        retry?.cancel()
+        if (retries >= (if (turnedAway) TURNED_AWAY_RETRIES else NETWORK_RETRIES)) return
+        retry = scope.launch {
+            delay(if (turnedAway) TURNED_AWAY_WAIT_MS else 2_000L shl retries)
+            retries++
+            // Not after Try again or a new queue; prepare alone leaves a paused song paused.
+            if (player.playerError != null) player.prepare()
+        }
     }
 
     /**

@@ -37,6 +37,8 @@ class TvTest {
             TvChannel("HRT 1", "https://live.example/hrt.m3u8", "Croatia", "", "Croatia · Croatia · Geo-blocked"),
         ), Tv.parse(list, countries))
         assertEquals("its own country goes without saying", "General", Tv.parse(list, countries, "ug").first().detail)
+        assertEquals("nor does its own category", listOf("Uganda", "Uganda · Music · 480p · Not 24/7"),
+            Tv.parse(list, countries, "general").take(2).map { it.detail })
         assertEquals("Geo-blocked", Tv.parse(list, countries, "Croatia").last().detail)
         assertEquals(emptyList<TvChannel>(), Tv.parse("<html>not a list</html>", countries))
     }
