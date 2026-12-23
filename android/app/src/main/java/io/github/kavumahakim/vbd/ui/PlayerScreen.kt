@@ -1,6 +1,5 @@
 package io.github.kavumahakim.vbd.ui
 
-import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -9,6 +8,7 @@ import android.view.TextureView
 import android.view.ViewGroup
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
@@ -358,7 +358,7 @@ fun MiniPlayer(player: Player?, ui: PlayerUi, onOpen: () -> Unit) {
 @Composable
 fun PlayerScreen(player: Player, ui: PlayerUi, onClose: () -> Unit) {
     var fullscreen by rememberSaveable { mutableStateOf(false) }
-    val activity = LocalContext.current as? Activity
+    val activity = LocalActivity.current
 
     // Fullscreen video turns the phone sideways and hides the status and navigation bars.
     DisposableEffect(fullscreen, activity) {
@@ -672,7 +672,7 @@ internal fun LyricsView(
     }
 }
 
-@OptIn(UnstableApi::class)
+@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 private fun VideoSurface(player: Player, modifier: Modifier = Modifier) {
     AndroidView(

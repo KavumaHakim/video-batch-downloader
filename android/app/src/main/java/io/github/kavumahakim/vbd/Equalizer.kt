@@ -7,6 +7,7 @@ import androidx.media3.common.util.UnstableApi
 import java.nio.ByteBuffer
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.sin
 
@@ -19,6 +20,7 @@ object Equalizer {
         "Flat" to FLAT,
         "Bass boost" to "7,4,0,0,0",
         "Treble boost" to "0,0,0,4,6",
+        "Full bass & treble" to "10,5,0,5,10",
         "Vocal" to "-3,0,4,4,0",
         "Rock" to "5,2,-2,2,4",
         "Dance" to "6,3,0,2,3",
@@ -36,7 +38,17 @@ object Equalizer {
 /** Shapes the sound by [Settings.equalizer] as it plays: one peaking filter for each band. */
 @UnstableApi
 class EqualizerProcessor(private val gains: () -> String = { SettingsStore.current.equalizer }) : BaseAudioProcessor() {
-    private class Filter(val b0: Float, val b1: Float, val b2: Float, val a1: Float, val a2: Float)
+    private class Filter(val b0: Float, val b1: Float, val b2: Float, val a1: Float, val a2: Float) {
+        /** How many decibels it raises a pitch by, given as a part of the sample rate. */
+        fun boost(at: Double): Double {
+            fun power(c0: Float, c1: Float, c2: Float): Double {
+                val re = c0 + c1 * cos(2 * PI * at) + c2 * cos(4 * PI * at)
+                val im = c1 * sin(2 * PI * at) + c2 * sin(4 * PI * at)
+                return re * re + im * im
+            }
+            return 10 * log10(power(b0, b1, b2) / power(1f, a1, a2))
+        }
+    }
 
     private var made: String? = null
     private var filters = emptyList<Filter>()
@@ -44,7 +56,6 @@ class EqualizerProcessor(private val gains: () -> String = { SettingsStore.curre
     private var memory = FloatArray(0)      // two values for each filter and channel
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
-        made = null
         return if (inputAudioFormat.encoding == C.ENCODING_PCM_16BIT) inputAudioFormat else AudioProcessor.AudioFormat.NOT_SET
     }
 
@@ -61,7 +72,10 @@ class EqualizerProcessor(private val gains: () -> String = { SettingsStore.curre
                 (-2 * cos(w) / a0).toFloat(), ((1 - alpha / a) / a0).toFloat())
         }
         // Loud songs already use the full range, so a boost has to make room for itself.
-        volume = 10.0.pow(-gains.max().coerceAtLeast(0) / 20.0).toFloat()
+        // Neighbouring bands overlap, so the most any pitch is raised can be above the highest gain.
+        val most = (0..60).map { 20 * 1000.0.pow(it / 60.0) }.filter { it < rate / 2 }
+            .maxOf { hz -> filters.sumOf { it.boost(hz / rate) } }.coerceAtLeast(0.0)
+        volume = 10.0.pow(-most / 20).toFloat()
         memory = FloatArray(filters.size * inputAudioFormat.channelCount * 2)
         made = text
     }
@@ -92,5 +106,6 @@ class EqualizerProcessor(private val gains: () -> String = { SettingsStore.curre
         out.flip()
     }
 
-    override fun onFlush(streamMetadata: AudioProcessor.StreamMetadata) = memory.fill(0f)
+    // What was still inside at the end of the last song came after its format was set, but is not in it.
+    override fun onFlush(streamMetadata: AudioProcessor.StreamMetadata) { made = null }
 }

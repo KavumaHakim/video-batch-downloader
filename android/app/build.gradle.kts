@@ -8,8 +8,8 @@ plugins {
 }
 
 // Release signing comes from android/keystore.properties, which is never
-// committed. Without it, release builds are signed with the debug key so they
-// still install for testing.
+// committed. Without it, release builds are left unsigned: one signed with
+// another key could be published, but could never update an installed app.
 val keystoreProps = Properties().apply {
     val file = rootProject.file("keystore.properties")
     if (file.exists()) file.inputStream().use { load(it) }
@@ -23,8 +23,8 @@ android {
         applicationId = "io.github.kavumahakim.vbd"
         minSdk = 24
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.14.0"
+        versionCode = 7
+        versionName = "0.15.0"
     }
 
     // yt-dlp ships with its own Python and FFmpeg per CPU type, which makes a
@@ -54,8 +54,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = if (keystoreProps.isNotEmpty()) signingConfigs.getByName("release")
-                            else signingConfigs.getByName("debug")
+            signingConfig = if (keystoreProps.isNotEmpty()) signingConfigs.getByName("release") else null
         }
     }
 

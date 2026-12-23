@@ -127,7 +127,7 @@ fun SearchScreen(snackbar: SnackbarHostState, onQueued: () -> Unit, modifier: Mo
         val q = query
         SearchSession.scope.launch {
             try {
-                results = Search.search(q, site)
+                results = Search.search(q, site).distinctBy { it.url }     // the list below takes each only once
                 if (site == "ytmusic" && results.isNotEmpty()) MusicStore.recordSearch(q)
             } catch (e: Exception) {
                 results = emptyList()

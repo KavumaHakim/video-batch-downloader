@@ -2,6 +2,7 @@ package io.github.kavumahakim.vbd
 
 import android.content.Context
 import android.os.SystemClock
+import android.util.AtomicFile
 import android.util.Log
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
@@ -16,10 +17,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -57,6 +62,8 @@ data class DownloadJob(
     val files: List<SavedFile> = emptyList(),
     /** Save only this part. */
     val clip: Clip? = null,
+    /** Queued by Following, which asks for it again itself when it was not finished. */
+    val automatic: Boolean = false,
 ) {
     val displayTitle: String get() = title.ifBlank { url.substringAfter("search1:") } + clip?.let { " · ${it.label}" }.orEmpty()
 }
@@ -99,6 +106,67 @@ object Downloads {
 
     fun init(context: Context) {
         app = context.applicationContext
+        // Not in the phone's backup: another phone has no use for a half-done queue.
+        file = AtomicFile(File(context.noBackupFilesDir, "queue.json"))
+        waiting = runCatching { parse(String(file.readFully())) }.getOrDefault(emptyList())
+        scope.launch {
+            _jobs.map { jobs -> jobs.filterNot { it.status.finished }.map { it.id } }.distinctUntilChanged().collect { save() }
+        }
+    }
+
+    // ------------------------------------------- when Android closes the app
+
+    private lateinit var file: AtomicFile
+    /** What the app was closed on, until [resume]. */
+    @Volatile private var waiting: List<DownloadJob> = emptyList()
+
+    /** Carries on with what was unfinished when the app was closed. Only with the app on screen: Android refuses the service otherwise. */
+    fun resume() {
+        val back = waiting.ifEmpty { return }
+        waiting = emptyList()
+        _jobs.update { back + it }
+        back.filter { it.needsReading }.forEach { scope.launch { read(it) } }
+        kick()
+    }
+
+    private fun save() {
+        val text = format(waiting + _jobs.value)
+        var out: java.io.FileOutputStream? = null
+        try {
+            out = file.startWrite()
+            out.write(text.toByteArray())
+            file.finishWrite(out)
+        } catch (e: IOException) {
+            Log.w("Downloads", "Could not save the queue", e)
+            file.failWrite(out)
+        }
+    }
+
+    internal fun format(jobs: List<DownloadJob>): String = JSONArray(jobs.filterNot { it.status.finished || it.automatic }.map { j ->
+        val s = j.settings
+        JSONObject().put("url", j.url).put("title", j.title).put("playlistTitle", j.playlistTitle).put("thumbnail", j.thumbnail)
+            .put("needsReading", j.needsReading).put("clip", j.clip?.let { JSONArray(listOf(it.start, it.end)) })
+            .put("audioOnly", s.audioOnly).put("quality", s.quality).put("audioFormat", s.audioFormat)
+            .put("audioQuality", s.audioQuality).put("subtitles", s.subtitles).put("subtitleLangs", s.subtitleLangs)
+            .put("playlistLimit", s.playlistLimit).put("playlistFolders", s.playlistFolders)
+            .put("skipExisting", s.skipExisting).put("spotifySource", s.spotifySource).put("albumArt", s.albumArt)
+    }).toString()
+
+    internal fun parse(text: String): List<DownloadJob> = JSONArray(text).objects().map { o ->
+        val reading = o.getBoolean("needsReading")
+        DownloadJob(
+            ids.getAndIncrement(), o.getString("url"),
+            SettingsStore.current.copy(
+                audioOnly = o.getBoolean("audioOnly"), quality = o.getString("quality"), audioFormat = o.getString("audioFormat"),
+                audioQuality = o.getString("audioQuality"), subtitles = o.getBoolean("subtitles"),
+                subtitleLangs = o.getString("subtitleLangs"), playlistLimit = o.getInt("playlistLimit"),
+                playlistFolders = o.getBoolean("playlistFolders"), skipExisting = o.getBoolean("skipExisting"),
+                spotifySource = o.getString("spotifySource"), albumArt = o.getBoolean("albumArt"),
+            ),
+            title = o.getString("title"), playlistTitle = o.getString("playlistTitle"), thumbnail = o.getString("thumbnail"),
+            needsReading = reading, status = if (reading) JobStatus.Reading else JobStatus.Queued,
+            clip = o.optJSONArray("clip")?.let { Clip(it.getInt(0), it.getInt(1)) },
+        )
     }
 
     val busy: Boolean get() = _jobs.value.any { !it.status.finished }
@@ -125,11 +193,11 @@ object Downloads {
 
     /** [playlistTitle] files them in that playlist's folder, when Settings keeps playlists apart. Returns the jobs' ids. */
     fun addSearchResults(
-        results: List<SearchResult>, settings: Settings, playlistTitle: String = "", clip: Clip? = null,
+        results: List<SearchResult>, settings: Settings, playlistTitle: String = "", clip: Clip? = null, automatic: Boolean = false,
     ): List<Long> {
         val jobs = results.map {
             DownloadJob(ids.getAndIncrement(), it.url, settings, title = it.title, thumbnail = it.thumbnail,
-                playlistTitle = playlistTitle, clip = clip)
+                playlistTitle = playlistTitle, clip = clip, automatic = automatic)
         }
         _jobs.update { it + jobs }
         if (jobs.isNotEmpty()) kick()
@@ -161,6 +229,7 @@ object Downloads {
             if (job.id in cancelled) return
             _jobs.update { list -> list.flatMap { if (it.id == job.id) replacements else listOf(it) } }
         } catch (e: Exception) {
+            if (job.id in cancelled) return
             val message = when (e) {
                 is YoutubeDLException -> Ytdlp.cleanError(e.message.orEmpty())
                 else -> e.message ?: e.toString()
@@ -200,7 +269,8 @@ object Downloads {
         val limit = SettingsStore.current.workers.coerceIn(1, 5)
         while (running.size < limit) {
             val next = _jobs.value.firstOrNull { it.status == JobStatus.Queued && !running.containsKey(it.id) } ?: break
-            update(next.id) { it.copy(status = JobStatus.Starting, error = "", progress = 0f) }
+            // Cancelled at this very moment, it stays cancelled.
+            update(next.id) { if (it.status == JobStatus.Queued) it.copy(status = JobStatus.Starting, error = "", progress = 0f) else it }
             val worker = scope.launch(start = CoroutineStart.LAZY) { run(next.id) }
             running[next.id] = worker
             worker.invokeOnCompletion {
@@ -214,8 +284,8 @@ object Downloads {
 
     private suspend fun run(id: Long) {
         val listed = job(id) ?: return
-        // A song is saved from YouTube Music's recording; a video keeps YouTube's first result, which has a real picture.
-        val job = if (listed.settings.audioOnly) listed.copy(url = Streams.watchUrl(listed.url)) else listed
+        // A song found by its name is saved from YouTube Music's recording, not from its official video.
+        val job = listed.copy(url = Streams.watchUrl(listed.url))
         val workDir = File(app.cacheDir, "work/$id").apply { deleteRecursively(); mkdirs() }
         var withSubs = job.settings.subtitles && !job.settings.audioOnly
         var withArt = job.settings.audioOnly && job.settings.albumArt && job.settings.audioFormat in Ytdlp.ART_FORMATS
@@ -478,7 +548,10 @@ object Downloads {
         setStatus(job.id, JobStatus.Saving)
         val folder = job.playlistTitle.takeIf { job.settings.playlistFolders && it.isNotBlank() }
             ?.let(Ytdlp::safeFolderName)
-        val saved = ready.map { MediaSaver.save(app, it, folder) }
+        val saved = ready.map { file ->
+            val tidy = File(file.parentFile, "${SongInfo.tidyTitle(file.nameWithoutExtension)}.${file.extension}")
+            MediaSaver.save(app, if (!tidy.exists() && file.renameTo(tidy)) tidy else file, folder)
+        }
         keepArchive(File(workDir, ARCHIVE_COPY), archiveFile(job.settings))
         update(job.id) {
             it.copy(

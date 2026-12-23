@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import cmath
+import math
+
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtWidgets import QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QSlider, QToolButton, QVBoxLayout, QWidget
 
@@ -11,7 +14,8 @@ MAX_DB = 12
 MAX_KEY = 6
 FLAT = (0, 0, 0, 0, 0)
 PRESETS = {
-    "Flat": FLAT, "Bass boost": (7, 4, 0, 0, 0), "Treble boost": (0, 0, 0, 4, 6), "Vocal": (-3, 0, 4, 4, 0),
+    "Flat": FLAT, "Bass boost": (7, 4, 0, 0, 0), "Treble boost": (0, 0, 0, 4, 6),
+    "Full bass & treble": (10, 5, 0, 5, 10), "Vocal": (-3, 0, 4, 4, 0),
     "Rock": (5, 2, -2, 2, 4), "Dance": (6, 3, 0, 2, 3), "Acoustic": (3, 2, 1, 2, 2), "Night": (-4, 0, 2, 2, -3),
 }
 CUSTOM = "Custom"
@@ -26,12 +30,28 @@ def parse_gains(text: str) -> tuple[int, ...]:
     return gains if len(gains) == len(BANDS) else FLAT
 
 
+def loudest_boost(gains: tuple[int, ...]) -> float:
+    """The most any pitch is raised, in decibels. Neighbouring bands overlap, so it can be above the highest gain."""
+    def boost(hz: float) -> float:
+        z = cmath.exp(-2j * math.pi * hz / 44100)
+        total = 0.0
+        for band, gain in zip(BANDS, gains):
+            a, w = 10 ** (gain / 40), 2 * math.pi * band / 44100
+            alpha = math.sin(w) / (2 * 0.9)
+            middle = -2 * math.cos(w) * z
+            total += 20 * math.log10(abs((1 + alpha * a + middle + (1 - alpha * a) * z * z)
+                                         / (1 + alpha / a + middle + (1 - alpha / a) * z * z)))
+        return total
+
+    return max(0.0, *(boost(20 * 1000 ** (step / 60)) for step in range(61)))      # 20 Hz to 20 kHz
+
+
 def sound_filter(key: int, gains: tuple[int, ...]) -> str:
     """FFmpeg filters for a key change in semitones and the equalizer; "" when neither changes anything."""
     filters = []
     if any(gains):
-        if max(gains) > 0:
-            filters.append(f"volume=-{max(gains)}dB")       # room for the boost, so loud parts don't distort
+        if (boost := loudest_boost(gains)) > 0:
+            filters.append(f"volume=-{boost:.1f}dB")        # room for it, so loud parts don't distort
         filters += [f"equalizer=f={hz}:t=q:w=0.9:g={gain}" for hz, gain in zip(BANDS, gains) if gain]
     if key:
         ratio = 2 ** (key / 12)

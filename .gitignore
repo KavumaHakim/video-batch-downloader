@@ -7,6 +7,8 @@ __pycache__/
 # App runtime data
 downloads/
 download.log
+download.log.1
+*.part
 download_history.json
 settings.json
 following.json

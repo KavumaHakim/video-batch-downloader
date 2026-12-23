@@ -105,7 +105,7 @@ private fun InputStream.readNBytesCompat(max: Int): ByteArray {
     return out.toByteArray()
 }
 
-@OptIn(UnstableApi::class)
+@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 fun SettingsScreen(snackbar: SnackbarHostState, onBack: () -> Unit, onOpenGuide: () -> Unit, modifier: Modifier = Modifier) {
     val context = LocalContext.current

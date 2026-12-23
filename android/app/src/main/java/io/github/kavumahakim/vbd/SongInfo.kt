@@ -304,6 +304,31 @@ object SongInfo {
         return clean(plain(artist), bare)
     }
 
+    // What uploaders add to a song's name in a file: "(Official Video)", "[4K]", "| Official Music Video HD".
+    private const val LABEL = "(?:official|oficial|officiel(?:le)?|offizielles?|ufficiale|videoclip(?:e)?|video|clipe?|audio|lyrics?|" +
+        "visuali[sz]er|m[/⧸_]?v|hd|hq|uhd|[48]k|\\d{3,4}p)"
+    private const val FILLER = "(?:music|version|full|new|with|the|and)"
+    private val LABELS_ONLY = Regex("(?=.*\\b$LABEL\\b)(?:\\b(?:$LABEL|$FILLER)\\b|[\\W_])+", RegexOption.IGNORE_CASE)
+    private val LABELLED = Regex("\\bofficial\\b.*\\b(?:video|audio|visuali[sz]er)\\b", RegexOption.IGNORE_CASE)
+    private val LABEL_WORD = Regex("\\b(?:music|$LABEL)\\b", RegexOption.IGNORE_CASE)
+    private val BRACKETS = Regex("\\s*[(\\[\\{【（]([^()\\[\\]\\{\\}【】（）]*)[)\\]\\}】）]")
+    private val LABEL_TAIL = Regex(
+        "(?:\\W+official\\s+|\\s*[-–—|｜:：]\\s*(?=(?:music|lyrics?)\\s+video))(?:\\b(?:music|$LABEL)\\b\\W*)+$", RegexOption.IGNORE_CASE)
+
+    /** The title without "(Official Video)" and the like, for a file's name. "(Live)" and "(Remix)" stay. */
+    fun tidyTitle(title: String): String {
+        val short = BRACKETS.replace(title) { m ->
+            val words = m.groupValues[1]
+            when {
+                LABELS_ONLY.matches(words) -> ""
+                !LABELLED.containsMatchIn(words) -> m.value
+                // "(Official Live Video)" is still a live one.
+                else -> " (${words.replace(LABEL_WORD, " ").replace(Regex("\\s+"), " ").trim(' ', '-', '|', ',', '/')})"
+            }
+        }.replace(LABEL_TAIL, "")
+        return short.replace(Regex("\\s+"), " ").trim(' ', '-', '–', '—', '|', '｜').ifEmpty { title }
+    }
+
     private val ODD_SPACE = Regex("[\\u00a0\\u2000-\\u200b\\u202f\\u3000]")
     private val LONG_DASH = Regex("\\s+[–—]\\s+")
     private val FOREIGN_NOISE = Regex("\\s*[(\\[][^)\\]]*(oficial|officiel|\\bclip\\b)[^)\\]]*[)\\]]", RegexOption.IGNORE_CASE)

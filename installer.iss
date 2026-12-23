@@ -3,7 +3,7 @@
 ; Requires dist\VideoBatchDownloader.exe to exist first.
 
 #define AppName "Video Batch Downloader"
-#define AppVersion "0.14.0"
+#define AppVersion "0.15.0"
 #define AppPublisher "KavumaHakim"
 #define AppURL "https://github.com/KavumaHakim/video-batch-downloader"
 #define AppExe "VideoBatchDownloader.exe"
@@ -82,3 +82,8 @@ Type: files; Name: "{app}\settings.json"
 Type: filesandordirs; Name: "{app}\yt-dlp"
 Type: files; Name: "{app}\{#AppExe}.old"
 Type: files; Name: "{app}\download_history.json"
+Type: files; Name: "{app}\download.log.1"
+Type: files; Name: "{app}\crash.log"
+Type: files; Name: "{app}\following.json"
+Type: files; Name: "{app}\*.part"
+Type: filesandordirs; Name: "{app}\lyrics"

@@ -39,6 +39,7 @@ object Streams {
     private const val VIDEO = "video"
     private const val TAG = "Streams"
     private const val STAND_IN = "?"
+    private const val NO_OFFICIAL_VIDEOS = "no official videos"
     private const val EXPIRY_MARGIN_MS = 30L * 60 * 1000
     private const val FALLBACK_LIFETIME_MS = 2L * 60 * 60 * 1000
 
@@ -115,7 +116,13 @@ object Streams {
         app = context.applicationContext
         prefs = app.getSharedPreferences("stream_links", Context.MODE_PRIVATE)
         matchPrefs = app.getSharedPreferences("song_matches", Context.MODE_PRIVATE)
-        for ((target, page) in matchPrefs.all) if (page is String) matches[target] = page
+        // Videos matched before official ones were avoided only stand in until they are looked for again.
+        val again = !matchPrefs.getBoolean(NO_OFFICIAL_VIDEOS, false)
+        for ((target, page) in matchPrefs.all) if (page is String) {
+            matches[if (again && !target.startsWith(STAND_IN) && "music.youtube.com" !in page) STAND_IN + target else target] = page
+        }
+        if (again) matchPrefs.edit().clear().putBoolean(NO_OFFICIAL_VIDEOS, true)
+            .apply { matches.forEach { (target, page) -> putString(target, page) } }.apply()
         val now = System.currentTimeMillis()
         val stale = mutableListOf<String>()
         for ((key, value) in prefs.all) {

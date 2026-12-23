@@ -244,7 +244,7 @@ object Backup {
         val id = info.id
         if (alreadyHave(id)) return Result(null, id, skipped = true)
         onTitle(info.name, info.thumbnails.maxByOrNull { it.height }?.url.orEmpty())
-        val name = safeName(info.name)
+        val name = safeName(SongInfo.tidyTitle(info.name))
         val meta = listOf("-metadata", "title=${info.name}", "-metadata", "artist=${info.uploaderName.orEmpty().removeSuffix(" - Topic")}")
         val audios = info.audioStreams.filter(::plainHttp)
 
@@ -384,7 +384,7 @@ object Backup {
     /** The page of YouTube Music's recording of the song a search target names, or null when it has none. Blocking. */
     fun findSong(target: String): String? = YtMusic.findSong(target.trim().replace(SEARCH, ""))?.pageUrl
 
-    /** YouTube's first video for a search target. Blocking. */
+    /** YouTube's upload of the song a search target names. Blocking. */
     fun findVideo(target: String): String {
         init()
         return resolve(target)
@@ -395,14 +395,25 @@ object Backup {
         val query = url.trim().substring(match.range.last + 1)
         val handler = ServiceList.YouTube.searchQHFactory
             .fromQuery(query, listOf(YoutubeSearchQueryHandlerFactory.VIDEOS), "")
-        val hit = SearchInfo.getInfo(ServiceList.YouTube, handler).relatedItems
-            .filterIsInstance<StreamInfoItem>().firstOrNull()
-            ?: throw IOException("No YouTube results for “$query”.")
-        return hit.url
+        val hits = SearchInfo.getInfo(ServiceList.YouTube, handler).relatedItems.filterIsInstance<StreamInfoItem>()
+        if (hits.isEmpty()) throw IOException("No YouTube results for “$query”.")
+        return hits[bestUpload(hits.map { it.name.orEmpty() to it.uploaderName.orEmpty() }, query)].url
     }
 
-    private fun safeName(title: String): String =
-        title.replace(Regex("[<>:\"/\\\\|?*\\x00-\\x1f]"), "_").trim().trimEnd('.').take(150).ifEmpty { "video" }
+    /** Which of these titles and uploaders is the song itself rather than its official video; failing that, the first. */
+    internal fun bestUpload(found: List<Pair<String, String>>, query: String): Int = found.indexOfFirst { (title, uploader) ->
+        (!OFFICIAL_VIDEO.containsMatchIn(title) || LYRICS_OR_AUDIO.containsMatchIn(title)) && YtMusic.isMatch(title, uploader, query)
+    }.coerceAtLeast(0)
+
+    private val OFFICIAL_VIDEO = Regex("\\b(official|oficial|officiel|music|hd|4k)\\W+(\\w+\\W+)?(video|clip)|" +
+        "\\b(video|clip)\\W+(oficial|officiel)|\\bm/?v\\b|[(\\[]\\s*video\\s*[)\\]]", RegexOption.IGNORE_CASE)
+    private val LYRICS_OR_AUDIO = Regex("\\b(lyrics?|audio)\\b", RegexOption.IGNORE_CASE)
+
+    internal fun safeName(title: String): String =
+        title.replace(Regex("[<>:\"/\\\\|?*\\x00-\\x1f]"), "_").trim().trimEnd('.')
+            // Android allows 255 bytes, and a letter can take three or four of them.
+            .let { t -> var end = minOf(t.length, 150); while (t.take(end).toByteArray().size > 180) end--; t.take(end) }
+            .trimEnd { it.isHighSurrogate() || it == ' ' }.ifEmpty { "video" }
 
     // ----------------------------------------------------------- downloading
 

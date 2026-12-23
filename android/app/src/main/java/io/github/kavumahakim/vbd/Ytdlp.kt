@@ -33,7 +33,7 @@ object Ytdlp {
         "bilisearch" to "Bilibili",
         "nicosearch" to "Niconico",
     )
-    val SPOTIFY_SOURCES = listOf("ytsearch" to "YouTube", "scsearch" to "SoundCloud")
+    val SPOTIFY_SOURCES = listOf("ytsearch" to "YouTube Music", "scsearch" to "SoundCloud")
     /** Search sites whose results the player can stream. */
     val STREAMABLE_SITES = setOf("ytmusic", "ytsearch")
 

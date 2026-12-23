@@ -33,14 +33,15 @@ way as on the desktop app.
 - **Spotify links** (tracks, albums, playlists) are read for their track
   names. Each track is then found on YouTube Music, else YouTube (or on
   SoundCloud, if you choose it for downloads), because Spotify's own audio is
-  DRM-protected. Downloads as video use YouTube.
+  DRM-protected. An official video is only used when nothing else matches.
 - **Search tab:** search YouTube, SoundCloud, Bilibili or Niconico, tick the
   results you want, and download them.
 - **Video is always H.264 in MP4**, up to 1080p. It plays on every phone and
   PC. When a site offers no H.264 at all, the app converts the video after
   downloading it, which can take a while for a long one.
 - **Audio** can be MP3, M4A, Opus, FLAC or WAV.
-- Downloads **carry on in the background**, with a progress notification.
+- Downloads **carry on in the background**, with a progress notification. If
+  Android closes the app before they are done, they start again when you next open it.
 - **Play without downloading:** tap ▶ on a YouTube search result, or
   **Play** beside **Download** for pasted links, playlists, channels and
   Spotify links. Audio streams from YouTube, with the next songs looked up
@@ -61,7 +62,7 @@ way as on the desktop app.
   bigger. **Singer** keeps a little of the voice as a guide. It works best on studio
   recordings; a mono recording can't be changed.
 - **Key and equalizer** (player ⋮) raises or lowers a song by up to six semitones at the
-  same speed, and has a five-band equalizer with presets such as Bass boost.
+  same speed, and has a five-band equalizer with presets such as Full bass & treble.
 - **Sleep timer** (player ⋮) pauses after 5 to 90 minutes, or when the song ends.
 - **Home-screen widget** with the cover, like, play and next.
 - **Following:** follow YouTube channels, artists and playlists from **Home**. The app looks
@@ -140,9 +141,9 @@ keyAlias=...
 keyPassword=...
 ```
 
-Without that file, release builds are signed with the debug key. They still
-install, but keep one real key for every release you publish, because Android
-only lets an APK update an installed app that was signed with the same key.
+Without that file, release builds are left unsigned and do not install; use a
+debug build for testing. Keep one key for every release you publish, because
+Android only lets an APK update an installed app that was signed with the same key.
 Never commit the key or `keystore.properties`; `.gitignore` already excludes
 them.
 

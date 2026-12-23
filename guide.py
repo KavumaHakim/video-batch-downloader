@@ -34,7 +34,7 @@ GUIDES = (
         "Paste the playlist, channel or album link into **Add links**.",
         "Press **Start download**. Every video in it gets its own card.",
         "To take only some, open **Settings** and set **Videos per playlist** first.",
-    ), "Spotify links work too. Spotify's own audio is protected, so each song is found on YouTube or SoundCloud.",
+    ), "Spotify links work too. Spotify's own audio is protected, so each song is found on YouTube Music or SoundCloud.",
         "Downloads"),
     Guide("Save only a part", (
         "Paste a link in **Downloads** and click its card.",
@@ -67,7 +67,7 @@ GUIDES = (
     Guide("Change the key and the sound", (
         "Press **Sound** in the player.",
         "Press **+** or **−** beside **Key** to raise or lower the song. Its speed stays the same.",
-        "Pick a preset beside **Equalizer**, such as Bass boost, or drag the sliders yourself.",
+        "Pick a preset beside **Equalizer**, such as Full bass & treble, or drag the sliders yourself.",
         "The change is heard a few seconds later. The next song in the queue is prepared ahead.",
     ), "The equalizer stays on until you choose Flat. The key goes back to the original when you close the app.", "Player"),
     Guide("Fall asleep to music", (

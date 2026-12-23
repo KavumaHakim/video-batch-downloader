@@ -19,7 +19,8 @@ Two downloads, same app:
 
 The installer needs no administrator rights. It installs to your own user
 folder, upgrades an older version in place, and keeps your settings, history
-and log.
+and log. Uninstalling removes those too, along with what you follow and your
+lyrics; your downloads stay.
 
 Windows may warn that the app is from an unknown publisher, because the build
 is not code-signed. Choose **More info → Run anyway** if you are happy to.
@@ -47,7 +48,7 @@ also from the system tray. When one is out, it tells you and shows an
 That is the whole thing. Files land in your output folder, which starts as
 `Video Batch Downloader` inside your Videos folder and can be changed in
 Settings. Each name ends with the video's id, as in `My song [dQw4w9WgXcQ].mp3`,
-so two videos with the same title are both kept.
+so two videos with the same title are both kept. Very long titles are shortened.
 
 ### What you can paste
 
@@ -56,7 +57,7 @@ so two videos with the same title are both kept.
 | A video link | That video. |
 | A playlist, channel or album link | Every video behind it, each queued separately. |
 | An Instagram post with several photos or clips | All of its items, as separate files. |
-| A Spotify track, album or playlist link | Each track, found on YouTube or SoundCloud. Spotify shares only the first 100 of a playlist. |
+| A Spotify track, album or playlist link | Each track, found on YouTube Music or SoundCloud. Spotify shares only the first 100 of a playlist. |
 | A `.txt` file of links | Everything in it — use **From a file**, or drop the file on the window. |
 
 Anything that is not a usable link stays in the list marked `Invalid` and is
@@ -184,8 +185,11 @@ soundtrack, so an audio format will fail on it.
 
 Spotify's own audio is copy-protected and cannot be downloaded — not here, not
 anywhere. What this app does instead is read a Spotify link to see *what is on
-it*, then find each track on **YouTube** or **SoundCloud** (your choice under
-**Find tracks on**) and download that.
+it*, then find each track on **YouTube Music** or **SoundCloud** (your choice
+under **Find tracks on**) and download that. YouTube Music has the recording
+itself, not the "Official Video" with its longer intro. A song it does not have
+is looked for on YouTube, which only gives an official video when nothing else
+matches.
 
 No Spotify account, login or setup is needed. Paste a track, album, playlist or
 artist link and each track becomes its own card, showing `Artist — Title` until
@@ -231,7 +235,7 @@ opens any media file you start the app with, such as from **Open with**.
 - **Shuffle** and **−10 / +10** second skip buttons sit beside the play button,
   with **playback speed** (0.5× to 2×, at the same pitch) in the row below.
 - **Sound** changes the key by up to six semitones at the same speed, and has a
-  five-band equalizer with presets such as Bass boost. A change takes a few
+  five-band equalizer with presets such as Full bass & treble. A change takes a few
   seconds to be heard, needs FFmpeg, and works on anything up to an hour long.
 - **Sleep** stops playing after 15 to 90 minutes, or when the current item ends.
 - **Karaoke** turns the singing down and shows the lyrics in large text, a few

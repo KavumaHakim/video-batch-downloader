@@ -37,6 +37,17 @@ _LRC_TAG = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)]")
 _LRC_TAG_RUN = re.compile(r"^\s*(\[[^\]]*]\s*)+")
 
 
+# What uploaders add to a song's name in a file: "(Official Video)", "[4K]", "| Official Music Video HD".
+_LABEL = (r"(?:official|oficial|officiel(?:le)?|offizielles?|ufficiale|videoclip(?:e)?|video|clipe?|audio|lyrics?|"
+          r"visuali[sz]er|m[/⧸_]?v|hd|hq|uhd|[48]k|\d{3,4}p)")
+_FILLER = r"(?:music|version|full|new|with|the|and)"
+_LABELS_ONLY = re.compile(rf"(?=.*\b{_LABEL}\b)(?:\b(?:{_LABEL}|{_FILLER})\b|[\W_])+", re.I)
+_LABELLED = re.compile(rf"\bofficial\b.*\b(?:video|audio|visuali[sz]er)\b", re.I)
+_BRACKETS = re.compile(r"\s*[(\[{【（]([^()\[\]{}【】（）]*)[)\]}】）]")
+_LABEL_TAIL = re.compile(
+    rf"(?:\W+official\s+|\s*[-–—|｜:：]\s*(?=(?:music|lyrics?)\s+video))(?:\b(?:music|{_LABEL})\b\W*)+$", re.I)
+
+
 def is_video_frame(url: str) -> bool:
     """A YouTube video still rather than an album cover (YouTube Music's covers live elsewhere)."""
     return not url or "ytimg.com" in url
@@ -53,6 +64,22 @@ def clean(artist: str, title: str) -> tuple[str, str]:
     t = _NOISE.sub("", _FEAT.sub("", t)).strip().strip("\"'“”")
     a = re.split(r" & |, | x ", _FEAT.sub("", a))[0].strip()
     return a, t
+
+
+def tidy_title(title: str) -> str:
+    """The title without "(Official Video)" and the like, for a file's name. "(Live)" and "(Remix)" stay."""
+    def tidy(match: re.Match[str]) -> str:
+        words = match[1]
+        if _LABELS_ONLY.fullmatch(words):
+            return ""
+        if not _LABELLED.search(words):
+            return match[0]
+        # "(Official Live Video)" is still a live one.
+        rest = " ".join(re.sub(rf"\b(?:music|{_LABEL})\b", " ", words, flags=re.I).split()).strip(" -|,/")
+        return f" ({rest})"
+
+    short = _LABEL_TAIL.sub("", _BRACKETS.sub(tidy, title))
+    return " ".join(short.split()).strip(" -–—|｜") or title
 
 
 def parse_lrc(text: str) -> list[tuple[int, str]]:
@@ -93,12 +120,12 @@ def stamp_line(text: str, cursor: int, ms: int) -> tuple[str, int]:
     return text, min(after + 1, len(text)) if after < len(text) else after
 
 
-def _norm(text: str) -> str:
+def norm(text: str) -> str:
     return "".join(ch for ch in re.sub(r"\s*[(\[].*?[)\]]", "", text).lower() if ch.isalnum())
 
 
 def _same_name(found: str, wanted: str) -> bool:
-    f, w = _norm(found), _norm(wanted)
+    f, w = norm(found), norm(wanted)
     return bool(f and w) and (f.startswith(w) or w.startswith(f))
 
 
@@ -212,6 +239,18 @@ if __name__ == "__main__":
     assert clean("Queen - Topic", "Bohemian Rhapsody - Remastered 2011") == ("Queen", "Bohemian Rhapsody - Remastered 2011")
     assert clean("Drake", "One Dance (feat. Wizkid & Kyla)") == ("Drake", "One Dance")
     assert clean("Oasis", "Wonderwall - Live") == ("Oasis", "Wonderwall - Live")
+    for title, short in {
+        "Adele - Hello (Official Video)": "Adele - Hello", "Adele - Hello [Official Music Video] [4K]": "Adele - Hello",
+        "Hello (Official Lyric Video) (Live)": "Hello (Live)", "Hello (Official Live Video)": "Hello (Live)",
+        "Hello (Remix) (Official Video HD)": "Hello (Remix)", "Hello | Official Music Video HD": "Hello",
+        "Hello Official Video": "Hello", "Hello - Music Video": "Hello", "Hola (Video Oficial)": "Hola", "Hello (M/V)": "Hello",
+        "Hello (Audio) ft. Someone": "Hello ft. Someone", "Hello (feat. Drake) [Official Audio]": "Hello (feat. Drake)",
+        "How to Make a Music Video": "How to Make a Music Video", "Video Killed the Radio Star": "Video Killed the Radio Star",
+        "Song (Video Game Theme)": "Song (Video Game Theme)", "Official Trailer (2026)": "Official Trailer (2026)",
+        "(Official Video)": "(Official Video)", "Hello (Remastered 2011)": "Hello (Remastered 2011)",
+        "Hello (The New Version)": "Hello (The New Version)", "24K Magic": "24K Magic",
+    }.items():
+        assert tidy_title(title) == short, (title, tidy_title(title))
     assert parse_lrc("[ar:Someone]\n[00:01.50]first\n[00:10.00][01:00.00]chorus\n[00:05.25]") == [
         (1500, "first"), (5250, ""), (10_000, "chorus"), (60_000, "chorus")]
     assert lrc_stamp(62_500) == "[01:02.50]" and lrc_stamp(59_999) == "[00:59.99]"

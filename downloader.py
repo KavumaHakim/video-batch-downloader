@@ -21,7 +21,8 @@ import aria2_setup
 import fallback
 import song_info
 import transcode
-from media_files import VIDEO_EXTS
+import youtube_music
+from media_files import VIDEO_EXTS, title_room
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -146,6 +147,7 @@ class DownloadJob:
     converting: bool = False    # downloaded, and being turned into H.264
     clip: Optional[tuple[int, int]] = None      # save only from this second to that one
     all_clients: bool = False   # the quick YouTube lookup failed: let yt-dlp try them all
+    page: str = ""              # what was downloaded for a search: the song it found
 
 
 # Codec -> container extension yt-dlp writes after FFmpegExtractAudio.
@@ -567,6 +569,9 @@ class DownloadManager:
                 self.logger.info("Quick lookup failed for %s, trying the full one: %s", job.url, message)
                 job.all_clients = True
                 message = self._run_once(job, config)
+            if message and not RATE_LIMITED.search(message) and youtube_music.rematch(job.url, job.page, self.logger):
+                self.logger.info("The song matched to %s failed, trying a video of it: %s", job.url, message)
+                message = self._run_once(job, config)
             if message is None:
                 self._status(job, "Cancelled")
                 return
@@ -705,13 +710,15 @@ class DownloadManager:
         target_dir = self._job_dir(job, config)
         target_dir.mkdir(parents=True, exist_ok=True)
         options = self._options(job, config, target_dir, with_subtitles, state)
+        url = job.page = youtube_music.watch_url(job.url, self.logger)
         _clip_cancel.event = self.cancel_event if job.clip else None
         with yt_dlp.YoutubeDL(options) as ydl:
+            ydl.add_post_processor(self._tidy_title_step(), when="pre_process")
             if config.wants_h264:
                 ydl.add_post_processor(self._h264_step(job, config))
             if config.audio_only:
                 ydl.add_post_processor(self._spare_saved_step(config), when="before_dl")
-            info = ydl.extract_info(job.url, download=False)
+            info = ydl.extract_info(url, download=False)
             head = self._first_entries(info)
             # A search target resolves to one hit, which is the video itself.
             item = head[0] if len(head) == 1 else info
@@ -726,9 +733,9 @@ class DownloadManager:
             elif item and item.get("extractor_key") == "Generic":
                 # The id of a bare file link is only its file name, and many are called master.m3u8.
                 tag = hashlib.sha1(job.url.encode("utf-8")).hexdigest()[:8]
-                ydl.params["outtmpl"]["default"] = str(target_dir / f"%(title)s [{tag}]{self._clip_suffix(job)}.%(ext)s")
-            if len(head) <= 1 and config.skip_existing and self._existing_output(ydl, item, config, target_dir):
-                job.output_path = str(self._prepared_path(ydl, item, target_dir, config.target_ext))
+                ydl.params["outtmpl"]["default"] = str(target_dir / f"%(title).{title_room(target_dir)}s [{tag}]{self._clip_suffix(job)}.%(ext)s")
+            if len(head) <= 1 and config.skip_existing and (saved := self._existing_output(ydl, item, config, target_dir)):
+                job.output_path = str(saved)
                 return "skipped"
             if self.cancel_event.is_set():
                 return "cancelled"
@@ -743,7 +750,7 @@ class DownloadManager:
                 if single and single.get("formats"):
                     ydl.process_ie_result(single, download=True)
                 else:
-                    ydl.download([job.url])
+                    ydl.download([url])
 
             try:
                 fetch()
@@ -759,6 +766,18 @@ class DownloadManager:
             if len(head) <= 1 and config.audio_only and item:
                 self._embed_cover(config, ydl, item, target_dir)
         return "completed"
+
+    @staticmethod
+    def _tidy_title_step() -> Any:
+        """Leaves "(Official Video)" and the like out of the title, and so out of the file's name."""
+        class TidyTitle(yt_dlp.postprocessor.PostProcessor):
+            def run(self, info: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+                if info.get("title"):
+                    info.setdefault("uploaded_title", info["title"])
+                    info["title"] = song_info.tidy_title(info["title"])
+                return [], info
+
+        return TidyTitle()
 
     @staticmethod
     def _spare_saved_step(config: DownloadConfig) -> Any:
@@ -894,7 +913,7 @@ class DownloadManager:
         self.logger.info("%s holds %d media items", job.url, job.media_count)
         # Every item carries the post's own title, so the plain template would
         # have them all write over one another.
-        template = str(target_dir / "%(title).100B - %(playlist_index)s [%(id)s].%(ext)s")
+        template = str(target_dir / f"%(title).{min(100, title_room(target_dir))}B - %(playlist_index)s [%(id)s].%(ext)s")
         # yt-dlp normalises a string outtmpl into this dict in its constructor;
         # read what is actually there rather than assuming the dict is present.
         outtmpl = ydl.params.get("outtmpl")
@@ -951,7 +970,7 @@ class DownloadManager:
     ) -> dict[str, Any]:
         options: dict[str, Any] = {
             # The id keeps two videos with one title apart.
-            "outtmpl": str(target_dir / f"%(title)s [%(id)s]{self._clip_suffix(job)}.%(ext)s"),
+            "outtmpl": str(target_dir / f"%(title).{title_room(target_dir)}s [%(id)s]{self._clip_suffix(job)}.%(ext)s"),
             "windowsfilenames": True,
             "restrictfilenames": False,
             "noplaylist": True,
@@ -1107,22 +1126,29 @@ class DownloadManager:
         return hook
 
     @staticmethod
-    def _prepared_path(ydl: Any, info: dict[str, Any], output_dir: Path, ext: str = "") -> Path:
-        path = Path(ydl.prepare_filename(info))
+    def _prepared_path(ydl: Any, info: dict[str, Any], output_dir: Path, ext: str = "", template: Optional[str] = None) -> Path:
+        path = Path(ydl.prepare_filename(info, outtmpl=template))
         if path.parent != output_dir:
             path = output_dir / path.name
         return path.with_suffix(f".{ext}") if ext else path
 
     def _existing_output(
         self, ydl: Any, info: dict[str, Any], config: DownloadConfig, target_dir: Path
-    ) -> bool:
+    ) -> Optional[Path]:
+        """The file this was saved to before, if it is still there."""
         if not info:
-            return False
-        prepared = self._prepared_path(ydl, info, target_dir)
-        candidates = {prepared.with_suffix(f".{config.target_ext}")}
-        if not config.audio_only:       # a saved video is not the song asked for
-            candidates.add(prepared)
-        return any(path.is_file() and path.stat().st_size > 0 for path in candidates)
+            return None
+        # Files saved before titles were tidied and shortened keep their longer name.
+        whole = re.sub(r"%\(title\)\.\d+s", "%(title)s", ydl.params["outtmpl"]["default"])
+        for title, template in ((info.get("title"), None), (info.get("uploaded_title") or info.get("title"), whole)):
+            prepared = self._prepared_path(ydl, {**info, "title": title}, target_dir, template=template)
+            candidates = [prepared.with_suffix(f".{config.target_ext}")]
+            if not config.audio_only:       # a saved video is not the song asked for
+                candidates.append(prepared)
+            for path in candidates:
+                if path.is_file() and path.stat().st_size > 0:
+                    return path
+        return None
 
     def _status(self, job: DownloadJob, status: str, error: str = "") -> None:
         job.status = status

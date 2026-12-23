@@ -51,7 +51,7 @@ data class Follow(
     fun updated(uploads: List<Upload>): Follow {
         val known = seen.toSet()
         val fresh = uploads.filter { it.id !in known }.distinctBy { it.id }
-        return copy(seen = (fresh.map { it.id } + seen).take(5000), news = (fresh + news).take(50))
+        return copy(seen = (fresh.map { it.id } + seen).take(5000), news = (fresh + news).take(Follows.CHANNEL_LOOK_BACK))
     }
 }
 
@@ -71,7 +71,9 @@ object Follows {
     private const val NOTIFICATION_ID = 4       // 1 to 3 are DownloadService's and AppUpdate's
     private const val MAX_TRIES = 3
     /** A channel lists its newest uploads first, so this many are enough to find what is new. */
-    private const val CHANNEL_LOOK = 15
+    internal const val CHANNEL_LOOK = 15
+    /** shortcut: how far back a look goes when all of those are new; raise it if a channel puts up more than this at once. */
+    internal const val CHANNEL_LOOK_BACK = 200
     private val CHANNEL_LINK = Regex("youtube\\.com/(?:@|channel/|c/|user/)", RegexOption.IGNORE_CASE)
 
     private lateinit var app: Context
@@ -133,6 +135,7 @@ object Follows {
         Playlists.flat("https://www.youtube.com/results?search_query=$query&sp=EgIQAg%3D%3D", 12)
             .map { Channel(entryUrl(it), it.str("title"), picture(it), it.optLong("channel_follower_count")) }
             .filter { it.url.isNotEmpty() && it.title.isNotEmpty() }
+            .distinctBy { it.url }
             .sortedByDescending { it.followers }
     }
 
@@ -167,6 +170,16 @@ object Follows {
             it.str("availability") !in setOf("subscriber_only", "premium_only", "needs_auth", "private")
     }.map { Upload(it.str("id").ifEmpty { entryUrl(it) }, entryUrl(it), it.str("title"), picture(it)) }
 
+    /** What a followed link holds: all of a playlist, or a channel's uploads since the last look. */
+    internal fun newest(url: String, seen: List<String>, read: (Int) -> List<Upload>): List<Upload> {
+        if (!CHANNEL_LINK.containsMatchIn(url)) return read(0)
+        val uploads = read(CHANNEL_LOOK)
+        if (uploads.isEmpty() || seen.isEmpty() || uploads.any { it.id in seen }) return uploads
+        // Up to the first known one: what follows it is old, whether it was seen or not.
+        val further = read(CHANNEL_LOOK_BACK)
+        return further.take(further.indexOfFirst { it.id in seen }.coerceAtLeast(0)).ifEmpty { uploads }
+    }
+
     // ---------------------------------------------------------------- checking
 
     fun checkOnOpen() {
@@ -190,14 +203,13 @@ object Follows {
             try {
                 Engine.await()
                 for (follow in _list.value) {
-                    val listing = try {
-                        Playlists.read(follow.url, if (CHANNEL_LINK.containsMatchIn(follow.url)) CHANNEL_LOOK else 0)
+                    val uploads = try {
+                        newest(follow.url, follow.seen) { limit -> uploads(Playlists.read(follow.url, limit).entries) }
                     } catch (e: Exception) {
                         Log.w("Follows", "Could not look at ${follow.url}: ${e.message}")
                         continue
                     }
                     read++
-                    val uploads = uploads(listing.entries)
                     val known = follow.seen.toSet()
                     found += uploads.filter { it.id !in known }.distinctBy { it.id }.map { follow to it }
                     edit(follow.url) { it.updated(uploads) }
@@ -224,7 +236,7 @@ object Follows {
             if (wanted.isEmpty()) continue
             val ids = Downloads.addSearchResults(
                 wanted.map { SearchResult(it.title, it.url, follow.title, null, null, it.thumbnail) },
-                SettingsStore.current, follow.title)
+                SettingsStore.current, follow.title, automatic = true)
             val jobs = Downloads.jobs.first { jobs -> jobs.none { it.id in ids && !it.status.finished } }.associateBy { it.id }
             val results = wanted.mapIndexed { i, upload -> upload.id to jobs[ids[i]]?.status }.toMap()
             edit(follow.url) { f ->

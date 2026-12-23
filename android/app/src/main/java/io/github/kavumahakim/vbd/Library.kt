@@ -52,6 +52,7 @@ object Library {
         (items + runCatching { Imports.load(context) }.getOrDefault(emptyList())).filter { it.mime.startsWith("video/") || it.mime.startsWith("audio/") }.sortedByDescending { it.added }
     }
 
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
     private fun fromMediaStore(context: Context): List<LibraryItem> {
         val root = "${Environment.DIRECTORY_DOWNLOADS}/${MediaSaver.FOLDER}/"
         val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI

@@ -16,6 +16,7 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
+    <!-- MissingIntentFilterForMediaSearch: the car menu has no search, so voice search is not offered. -->
     <application
         android:name=".VbdApp"
         android:allowBackup="true"
@@ -25,6 +26,7 @@
         android:requestLegacyExternalStorage="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.Vbd"
+        tools:ignore="MissingIntentFilterForMediaSearch"
         tools:targetApi="36">
 
         <activity

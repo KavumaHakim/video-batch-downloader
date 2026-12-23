@@ -100,6 +100,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         PlayerConnection.connect(this)
         AppUpdate.checkOnOpen(this)
+        Downloads.resume()
         Follows.checkOnOpen()
     }
 

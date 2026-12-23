@@ -35,6 +35,7 @@ from transcode import Transcoder, codec_label, video_codec
 from media_files import MEDIA_FILTER, PlayItem, file_title
 from sound_panel import FLAT, SoundPanel, parse_gains
 import worker_threads
+import youtube_music
 
 # The video and the separate audio of a stream are two players. A small drift
 # is eased out by playing the sound a touch faster or slower, which cannot be
@@ -176,7 +177,7 @@ def resolve_stream(page_url: str, audio_only: bool, logger: logging.Logger | Non
     if logger is not None:
         options["logger"] = logger
     with yt_dlp.YoutubeDL(options) as ydl:
-        info = ydl.extract_info(page_url, download=False)
+        info = ydl.extract_info(youtube_music.watch_url(page_url, logger), download=False)
     # A search ("ytsearch1:…", which is how Spotify tracks are matched) or a
     # playlist comes back as a list; the first entry is the one to play.
     while info and info.get("entries") is not None:

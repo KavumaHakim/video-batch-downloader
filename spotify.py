@@ -31,7 +31,7 @@ USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 # yt-dlp search prefixes a matched track can be looked for with.
 MATCH_SOURCES: list[tuple[str, str]] = [
-    ("YouTube", "ytsearch"),
+    ("YouTube Music", "ytsearch"),       # youtube_music.py turns the search into the song
     ("SoundCloud", "scsearch"),
 ]
 DEFAULT_MATCH_SOURCE = "ytsearch"

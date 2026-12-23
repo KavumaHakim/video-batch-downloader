@@ -21,10 +21,10 @@ import kotlin.math.sqrt
 
 /** The equalizer, the key, clip times and what counts as a new upload. */
 class SoundTest {
-    /** How many decibels the equalizer changes a tone by. */
-    private fun change(hz: Int, gains: String): Double {
-        val rate = 44100
+    /** How many decibels the equalizer changes a tone by; [before] is what it was used for first. */
+    private fun change(hz: Int, gains: String, rate: Int = 44100, before: (EqualizerProcessor) -> Unit = {}): Double {
         val processor = EqualizerProcessor { gains }
+        before(processor)
         processor.configure(AudioProcessor.AudioFormat(rate, 2, C.ENCODING_PCM_16BIT))
         processor.flush(AudioProcessor.StreamMetadata.DEFAULT)
         val input = ByteBuffer.allocateDirect(rate * 4).order(ByteOrder.nativeOrder())
@@ -51,6 +51,43 @@ class SoundTest {
         assertEquals(-6.0, change(910, "0,0,-6,0,0"), 0.5)
         assertEquals(listOf(0, 0, 0, 0, 0), Equalizer.gains("rubbish"))
         assertEquals(listOf(12, 0, 0, 0, -12), Equalizer.gains("99,0,0,0,-99"))
+    }
+
+    @Test fun noPresetMakesAnyPitchLouderThanItWas() {
+        for ((name, gains) in Equalizer.PRESETS) for (hz in listOf(30, 60, 100, 230, 500, 910, 2000, 3600, 9000, 14000, 17000))
+            assertTrue("$name at $hz", change(hz, gains) < 0.3)
+        val full = Equalizer.PRESETS.toMap().getValue("Full bass & treble")
+        for (hz in listOf(60, 14000)) assertTrue("$hz against the voice", change(hz, full) - change(910, full) > 8)
+    }
+
+    /** The end of one song reaches the equalizer after the next one's format does. */
+    @Test fun equalizerFollowsTheNextSongsRate() {
+        val gains = "0,0,0,0,9"
+        val switched = change(12000, gains, 48000) { p ->
+            p.configure(AudioProcessor.AudioFormat(22050, 2, C.ENCODING_PCM_16BIT))
+            p.flush(AudioProcessor.StreamMetadata.DEFAULT)
+            p.configure(AudioProcessor.AudioFormat(48000, 2, C.ENCODING_PCM_16BIT))
+            p.queueInput(ByteBuffer.allocateDirect(400).order(ByteOrder.nativeOrder()))
+            p.output
+        }
+        assertEquals(change(12000, gains, 48000), switched, 0.05)
+    }
+
+    @Test fun karaokeKeepsTheEndOfTheSong() {
+        val processor = KaraokeProcessor()
+        processor.configure(AudioProcessor.AudioFormat(44_100, 2, C.ENCODING_PCM_16BIT))
+        processor.flush(AudioProcessor.StreamMetadata.DEFAULT)
+        val input = ByteBuffer.allocateDirect(20_000 * 4).order(ByteOrder.nativeOrder())
+        repeat(20_000) { i -> input.putShort((i + 1).toShort()).putShort((i + 1).toShort()) }
+        input.flip()
+        processor.queueInput(input)
+        processor.queueEndOfStream()        // before what it gave so far was taken
+        val heard = mutableListOf<Int>()
+        while (!processor.isEnded) {
+            val out = processor.output
+            while (out.hasRemaining()) { heard += out.short.toInt(); out.short }
+        }
+        assertEquals((1..20_000).toList(), heard)
     }
 
     @Test fun keyComesBackFromThePitch() {

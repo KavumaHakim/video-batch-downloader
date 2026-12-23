@@ -29,6 +29,7 @@ object YtMusic {
     private const val REFUSED_PAUSE_MS = 5 * 60_000L
     @Volatile private var refusedUntil = 0L
     private val VERSIONS = Regex("\\b(live|acoustic|remix|mix|extended|instrumental|karaoke|cover|slowed|sped up|nightcore)\\b")
+    private val GUESTS = Regex("\\s*[(\\[](feat|ft|with)\\b[^)\\]]*[)\\]]", RegexOption.IGNORE_CASE)
     private val DURATION = Regex("^\\d+(?::\\d{2}){1,2}$")
 
     suspend fun searchSongs(query: String): List<Song> = withContext(Dispatchers.IO) { songs(query, waitMs = 8_000) }
@@ -39,27 +40,31 @@ object YtMusic {
 
     /**
      * The song "artist title" names, or null when none of the first results is it. Asked twice:
-     * the same search leaves the right song out now and then. A refusal, which takes many seconds to
+     * commas and "(with …)" throw the search off, so the full words are only the second try. A refusal, which takes many seconds to
      * arrive, throws and keeps this from asking again for a while: songs must not each wait for one. Blocking.
      */
     fun findSong(query: String): Song? {
         if (System.currentTimeMillis() < refusedUntil) throw IOException("YouTube Music is refusing searches for now")
-        fun ask() = songs(query, waitMs = 5_000).take(5).firstOrNull { isMatch(it.title, it.artist, query) }
+        fun ask(words: String) = songs(words, waitMs = 5_000).take(5).firstOrNull { isMatch(it.title, it.artist, query) }
         return try {
-            ask() ?: ask()
+            ask(plainWords(query)) ?: ask(query)
         } catch (e: IOException) {
             refusedUntil = System.currentTimeMillis() + REFUSED_PAUSE_MS
             throw e
         }
     }
 
+    internal fun plainWords(query: String): String =
+        query.replace(GUESTS, "").replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s'’.&$-]"), " ").trim().replace(Regex("\\s+"), " ").ifEmpty { query }
+
     /** The search always answers with something, so a song it lacks would come back as another one. */
     internal fun isMatch(title: String, artist: String, query: String): Boolean {
         fun versions(s: String) = VERSIONS.findAll(s.lowercase()).map { it.value }.toSet()
         val wanted = SongInfo.norm(query)
-        val name = SongInfo.norm(SongInfo.terms(artist, title).second)
+        val (singer, song) = SongInfo.terms(artist, title)
+        val name = SongInfo.norm(song)
         return name.isNotEmpty() && name in wanted && versions("$artist $title") == versions(query) &&
-            artist.split(",", "&", " x ", " and ").map(SongInfo::norm).any { it.isNotEmpty() && it in wanted }
+            (artist.split(",", "&", " x ", " and ") + singer).map(SongInfo::norm).any { it.isNotEmpty() && it in wanted }
     }
 
     /** Up to 50 songs that go with [videoId], the song itself first. */

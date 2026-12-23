@@ -92,8 +92,8 @@ fun HomeScreen(
     fun say(text: String) {
         scope.launch { snackbar.currentSnackbarData?.dismiss(); snackbar.showSnackbar(text) }
     }
-    fun play(songs: List<Song>, start: Int = 0) {
-        PlayerConnection.play(context, songs.map { it.toPlayItem() }, start)
+    fun play(songs: List<Song>, start: Int = 0, positionMs: Long = 0) {
+        PlayerConnection.play(context, songs.map { it.toPlayItem() }, start, positionMs)
     }
 
     ScreenScaffold(
@@ -132,7 +132,7 @@ fun HomeScreen(
                 item(key = "resume") {
                     val song = q.songs.getOrNull(q.index) ?: q.songs.first()
                     Card(
-                        onClick = { play(q.songs, q.index); onPlaying() },
+                        onClick = { play(q.songs, q.index, q.positionMs); onPlaying() },
                         shape = RoundedCornerShape(24.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -145,7 +145,7 @@ fun HomeScreen(
                                 Text(song.title, style = MaterialTheme.typography.titleMedium, maxLines = 1,
                                     overflow = TextOverflow.Ellipsis)
                             }
-                            FilledIconButton(onClick = { play(q.songs, q.index); onPlaying() }) {
+                            FilledIconButton(onClick = { play(q.songs, q.index, q.positionMs); onPlaying() }) {
                                 Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume")
                             }
                         }

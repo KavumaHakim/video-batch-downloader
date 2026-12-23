@@ -37,6 +37,7 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
 import androidx.media3.session.LibraryResult
+import androidx.media3.session.SessionError
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.Futures
@@ -246,11 +247,9 @@ class PlaybackService : MediaLibraryService() {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 retries = 0
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) failed = 0      // the last one played to its end
-                // Another song chosen during the wait starts at once.
-                if (retry?.isActive == true) {
-                    retry?.cancel()
-                    player.prepare()
-                }
+                // A song that failed leaves the player stopped, so another one chosen after it has to start it again.
+                retry?.cancel()
+                if (player.playerError != null) player.prepare()
                 prefetchAhead(player)
                 // A new song counts once it actually plays: restoring a queue
                 // or queueing music paused is not listening to it.
@@ -343,7 +342,7 @@ class PlaybackService : MediaLibraryService() {
                     session: MediaLibrarySession, browser: MediaSession.ControllerInfo, params: LibraryParams?,
                 ): ListenableFuture<LibraryResult<MediaItem>> = Futures.immediateFuture(
                     if (mayBrowse(session, browser)) LibraryResult.ofItem(CarMenu.folder(CarMenu.ROOT, "Library"), params)
-                    else LibraryResult.ofError(LibraryResult.RESULT_ERROR_PERMISSION_DENIED)
+                    else LibraryResult.ofError(SessionError.ERROR_PERMISSION_DENIED)
                 )
 
                 override fun onGetChildren(
@@ -351,7 +350,7 @@ class PlaybackService : MediaLibraryService() {
                     page: Int, pageSize: Int, params: LibraryParams?,
                 ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
                     if (!mayBrowse(session, browser)) {
-                        return Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_PERMISSION_DENIED))
+                        return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_PERMISSION_DENIED))
                     }
                     return answer {
                         val all = CarMenu.children(this@PlaybackService, parentId)
@@ -428,7 +427,8 @@ class PlaybackService : MediaLibraryService() {
         val songs = (0 until player.mediaItemCount).mapNotNull { player.getMediaItemAt(it).toSong() }
         if (songs.isEmpty()) return
         val current = player.currentMediaItem?.toSong()
-        val index = songs.indexOfFirst { it.key == current?.key }.coerceAtLeast(0)
+        // Counted, not looked for: a song can be in the queue twice.
+        val index = (0 until player.currentMediaItemIndex).count { player.getMediaItemAt(it).toSong() != null }.coerceAtMost(songs.lastIndex)
         MusicStore.saveQueue(SavedQueue(songs, index, if (current != null) player.currentPosition else 0))
     }
 
@@ -625,6 +625,7 @@ object PlayerConnection {
     private var future: ListenableFuture<MediaController>? = null
     private var pending: ((MediaController) -> Unit)? = null
 
+    @androidx.annotation.OptIn(UnstableApi::class)
     fun connect(context: Context) {
         if (future != null) return
         val app = context.applicationContext
@@ -633,8 +634,11 @@ object PlayerConnection {
         future = f
         f.addListener({
             val c = runCatching { f.get() }.getOrNull()
+            if (future !== f) return@addListener        // let go of meanwhile
             _controller.value = c
-            if (c != null) {
+            if (c == null) {
+                future = null       // so the next tap connects again
+            } else {
                 val action = pending
                 pending = null
                 if (action != null) action(c) else restore(c)
@@ -685,12 +689,12 @@ object PlayerConnection {
         }
     }
 
-    /** Replace the queue with [items] and start at [start]. */
-    fun play(context: Context, items: List<PlayItem>, start: Int = 0) {
+    /** Replace the queue with [items] and start at [start], [positionMs] into it. */
+    fun play(context: Context, items: List<PlayItem>, start: Int = 0, positionMs: Long = 0) {
         if (items.isEmpty()) return
         restored = true
         withController(context) { c ->
-            c.setMediaItems(items.map { it.toMediaItem() }, start.coerceIn(items.indices), 0L)
+            c.setMediaItems(items.map { it.toMediaItem() }, start.coerceIn(items.indices), positionMs)
             c.prepare()
             c.play()
         }

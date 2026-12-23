@@ -27,6 +27,10 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
+import youtube_music
+from media_files import title_room
+from song_info import tidy_title
+
 PYTUBEFIX_IMPORT_ERROR = ""
 try:
     import pytubefix
@@ -99,7 +103,8 @@ def is_youtube_playlist(url: str) -> bool:
 
 
 def _resolve(url: str) -> str:
-    """Turn ytsearch1:<words> into the watch URL of the top hit."""
+    """Turn ytsearch1:<words> into the song's page, or the top hit's."""
+    url = youtube_music.watch_url(url)
     match = SEARCH_PREFIX.match(url.strip())
     if not match:
         return url
@@ -251,14 +256,16 @@ def download(
 
     title = str(yt.title or yt.video_id)
     on_title(title, str(getattr(yt, "thumbnail_url", "") or ""))
-    name = f"{safe_filename(title)} [{yt.video_id}]"
+    name = f"{safe_filename(tidy_title(title))[:title_room(target_dir)]} [{yt.video_id}]"
+    # Files saved before titles were tidied and shortened keep their longer name.
+    names = (name, f"{safe_filename(title)} [{yt.video_id}]")
     target_dir.mkdir(parents=True, exist_ok=True)
     stop = cancel.is_set
 
     if audio_format:
         final = target_dir / f"{name}.{audio_format}"
-        if skip_existing and final.is_file() and final.stat().st_size > 0:
-            return "skipped", final
+        if skip_existing and (saved := _saved(target_dir, names, audio_format)):
+            return "skipped", saved
         if not ffmpeg:
             raise RuntimeError(f"Converting to {audio_format.upper()} needs FFmpeg.")
         audio = _pick_audio(streams, prefer_m4a=audio_format in {"m4a", "mp3"})
@@ -283,8 +290,8 @@ def download(
         return "completed", final
 
     final = target_dir / f"{name}.mp4"
-    if skip_existing and final.is_file() and final.stat().st_size > 0:
-        return "skipped", final
+    if skip_existing and (saved := _saved(target_dir, names, "mp4")):
+        return "skipped", saved
     cap = 0 if quality == "Best available" else int(quality.rstrip("p"))
     video = _pick_video(streams, cap, video_codec) if ffmpeg else None
     audio = _pick_audio(streams, prefer_m4a=True) if video is not None else None
@@ -325,6 +332,11 @@ def download(
         for part in parts:
             _remove(part)
     return "completed", final
+
+
+def _saved(folder: Path, names: tuple[str, ...], ext: str) -> Optional[Path]:
+    paths = (folder / f"{name}.{ext}" for name in names)
+    return next((path for path in paths if path.is_file() and path.stat().st_size > 0), None)
 
 
 def _remove(path: Optional[str]) -> None:

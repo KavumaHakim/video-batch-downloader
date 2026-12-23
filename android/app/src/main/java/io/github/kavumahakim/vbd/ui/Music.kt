@@ -159,6 +159,7 @@ fun SongMenuButton(
 @Composable
 fun AddToPlaylistSheet(songs: List<Song>, onDismiss: () -> Unit, say: (String) -> Unit) {
     val playlists by MusicStore.playlists.collectAsState()
+    val liked by MusicStore.liked.collectAsState()
     var naming by remember { mutableStateOf(false) }
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Text("Add to playlist", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(start = 24.dp, bottom = 8.dp))
@@ -172,7 +173,7 @@ fun AddToPlaylistSheet(songs: List<Song>, onDismiss: () -> Unit, say: (String) -
                 )
             }
             item {
-                PlaylistPickRow("Liked songs", MusicStore.liked.value.size, Icons.Rounded.Favorite) {
+                PlaylistPickRow("Liked songs", liked.size, Icons.Rounded.Favorite) {
                     val n = MusicStore.addToPlaylist(MusicStore.LIKED_ID, songs)
                     say(if (n == 0) "Already in Liked songs" else "Added to Liked songs"); onDismiss()
                 }

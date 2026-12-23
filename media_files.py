@@ -28,6 +28,12 @@ def file_title(path: str) -> str:
     return _FILE_ID.sub("", Path(path).stem)
 
 
+def title_room(folder: Path) -> int:
+    """How many letters of a title fit in a file's name there: Windows allows 259 for a whole path."""
+    # 60 are for the id, a clip's times and endings such as ".f137.mp4.part.aria2".
+    return max(40, min(150, 259 - 60 - len(str(folder.absolute()))))
+
+
 def is_playable(path: str) -> bool:
     suffix = Path(path).suffix.lower() if path else ""
     return suffix in VIDEO_EXTS or suffix in AUDIO_EXTS

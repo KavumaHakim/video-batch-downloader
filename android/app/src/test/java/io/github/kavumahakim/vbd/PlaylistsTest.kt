@@ -37,6 +37,23 @@ class PlaylistsTest {
         assertTrue("the remix was asked for", !YtMusic.isMatch("Hello", "Adele", "Adele Hello - Remix"))
     }
 
+    @Test fun passesOverTheOfficialVideo() {
+        fun pick(query: String, vararg found: Pair<String, String>) = Backup.bestUpload(found.toList(), query)
+        val video = "Adele - Hello (Official Music Video)" to "AdeleVEVO"
+        assertEquals(1, pick("Adele Hello", video, "Hello" to "Adele - Topic"))
+        assertEquals(1, pick("Adele Hello", video, "Adele - Hello (Official Audio)" to "Adele"))
+        assertEquals(2, pick("Adele Hello", video, "Adele - Hello (Live)" to "Adele", "Adele - Hello (Lyrics)" to "Some Channel"))
+        assertEquals("nothing else is the song", 0, pick("Adele Hello", video, "Someone Like You" to "Adele - Topic"))
+        assertEquals("Rema Selena Gomez Calm Down", YtMusic.plainWords("Rema, Selena Gomez Calm Down (with Selena Gomez)"))
+        assertEquals("P!nk is searched for as it is typed second", "P nk Try", YtMusic.plainWords("P!nk Try"))
+    }
+
+    @Test fun fileNamesFit() {
+        assertEquals("AC_DC", Backup.safeName("AC/DC."))
+        assertTrue(Backup.safeName("あ".repeat(200)).toByteArray().size <= 180)
+        assertEquals("a".repeat(150), Backup.safeName("a".repeat(200)))
+    }
+
     @Test fun carEntriesLeadBackToTheirSong() {
         val song = Song("https://www.youtube.com/watch?v=4Wxi4sVCeo0", "t")
         assertEquals("liked" to "4Wxi4sVCeo0", CarMenu.parse(CarMenu.idFor("liked", song)))

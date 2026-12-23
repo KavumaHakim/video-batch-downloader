@@ -18,7 +18,7 @@ import player
 from downloader import find_ffmpeg
 from karaoke import FILTER
 from media_files import PlayItem
-from sound_panel import FLAT
+from sound_panel import FLAT, PRESETS, sound_filter
 
 FFMPEG = find_ffmpeg()
 LOG = logging.getLogger("test")
@@ -56,6 +56,17 @@ class KaraokeTest(unittest.TestCase):
         self.assertGreater(self.loudness(60, 0), -4, "bass")
         self.assertGreater(self.loudness(12000, 0), -4, "cymbals")
         self.assertAlmostEqual(self.loudness(1000, 50), -6, delta=1.5, msg="half the singer")
+
+    def test_full_bass_and_treble(self) -> None:
+        def change(hz: int) -> float:
+            log = subprocess.run([FFMPEG, "-hide_banner", "-nostdin", "-f", "lavfi", "-i", f"aevalsrc=0.3*sin(2*PI*{hz}*t):s=44100:d=1",
+                                  "-af", sound_filter(0, PRESETS["Full bass & treble"]) + ",volumedetect", "-f", "null", "-"],
+                                 capture_output=True, text=True, check=True).stderr
+            return float(re.search(r"mean_volume: (-?[\d.]+) dB", log)[1]) - 20 * math.log10(0.3 / math.sqrt(2))
+
+        for hz in (60, 14000):
+            self.assertAlmostEqual(change(hz), 0, delta=0.4, msg="no louder than before, so it can't distort")
+            self.assertGreater(change(hz) - change(910), 7)
 
     def wait(self, until) -> None:
         deadline = time.monotonic() + 15
@@ -151,6 +162,27 @@ class KaraokeTest(unittest.TestCase):
         window.sound_panel.set_key(0)
         self.wait(lambda: not window._karaoke_playing)
         self.assertFalse(window.audio_out.isMuted())
+
+    def test_queue_goes_on_with_a_key_set(self) -> None:
+        songs = []
+        for name in "abc":
+            songs.append(self.dir / f"{name}.wav")
+            tone(songs[-1], "0.1*sin(2*PI*440*t)", "0.1*sin(2*PI*660*t)", 2)
+        window = player.PlayerWindow(LOG, volume=0, ffmpeg_locator=lambda: FFMPEG)
+        self.addCleanup(window.shutdown)
+        window.play_items([PlayItem(title=p.stem, path=str(p)) for p in songs], replace=True)
+        a, b, c = window.items
+        window.sound_panel.set_key(-2)
+        self.wait(lambda: window._karaoke_playing)
+        self.wait(lambda: window.current is b)
+        window.sound_panel.set_key(3)       # changed again as it plays
+        self.wait(lambda: window.current is c)
+        self.wait(lambda: window.player.mediaStatus() == player.QMediaPlayer.MediaStatus.EndOfMedia)
+        window.sound_panel.set_key(1)       # and after the end
+        window.play_index(0)
+        window.next()
+        self.assertIs(window.current, b)
+        self.wait(lambda: window.player.playbackState() == player.QMediaPlayer.PlaybackState.PlayingState and window._karaoke_playing)
 
     def test_sleep_timer(self) -> None:
         songs = []

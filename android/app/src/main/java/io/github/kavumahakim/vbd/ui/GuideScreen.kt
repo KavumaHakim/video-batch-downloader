@@ -104,7 +104,7 @@ private val GUIDES = listOf(
     Guide(Icons.Rounded.Equalizer, "Change the key and the sound", listOf(
         "In the player, tap ⋮ → **Key and equalizer**.",
         "Tap **+** or **−** to raise or lower the song. Its speed stays the same.",
-        "Pick a preset such as **Bass boost**, or drag the sliders yourself.",
+        "Pick a preset such as **Full bass & treble**, or drag the sliders yourself.",
     ), "The equalizer stays on for every song until you choose **Flat**."),
     Guide(Icons.Rounded.Bedtime, "Fall asleep to music", listOf(
         "In the player, tap ⋮ → **Sleep timer**.",
@@ -136,7 +136,7 @@ private val GUIDES = listOf(
         "Paste the playlist, channel or album link in **Downloads**.",
         "Tap **Download**. Each video gets its own card.",
         "To take only some, set **Videos per playlist** in Settings first.",
-    ), "Spotify links work too. Spotify's own audio is protected, so each song is found on YouTube Music, YouTube or SoundCloud.", GuideLink.Downloads),
+    ), "Spotify links work too. Spotify's own audio is protected, so each song is found on YouTube Music or SoundCloud.", GuideLink.Downloads),
     Guide(Icons.Rounded.NotificationsActive, "Follow a channel or artist", listOf(
         "On **Home**, tap **Following**, then **Follow**.",
         "Type a name and tap **Find**, or paste a channel or playlist link. Then pick the right one.",

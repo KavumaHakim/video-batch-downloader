@@ -24,6 +24,8 @@ from search import format_views
 CHECK_EVERY = 6 * 60 * 60
 # A channel lists its newest uploads first, so this many are enough to find what is new.
 CHANNEL_LOOK = 15
+# shortcut: how far back a look goes when all of those are new; raise it if a channel puts up more than this at once.
+CHANNEL_LOOK_BACK = 200
 CHANNEL_LINK = re.compile(r"youtube\.com/(?:@|channel/|c/|user/)", re.I)
 MAX_TRIES = 3
 
@@ -49,8 +51,21 @@ class Follow:
         known = set(self.seen)
         fresh = [Upload(e.url, e.title or e.url, e.thumbnail) for e in entries if e.watchable and e.url not in known]
         self.seen = ([u.url for u in fresh] + self.seen)[:5000]
-        self.news = (fresh + self.news)[:50]
+        self.news = (fresh + self.news)[:CHANNEL_LOOK_BACK]
         return fresh
+
+
+def newest(url: str, seen: list[str], read: Callable[[int], list[PlaylistEntry]]) -> list[PlaylistEntry]:
+    """What a followed link holds: all of a playlist, or a channel's uploads since the last look."""
+    if not CHANNEL_LINK.search(url):
+        return read(0)
+    entries = read(CHANNEL_LOOK)
+    if not entries or not seen or any(e.url in seen for e in entries):
+        return entries
+    further = read(CHANNEL_LOOK_BACK)
+    # Up to the first known one: what follows it is old, whether it was seen or not.
+    known = next((i for i, e in enumerate(further) if e.url in seen), 0)
+    return further[:known] or entries
 
 
 def load(path: Path) -> list[Follow]:
@@ -348,15 +363,15 @@ class FollowingPage(QWidget):
         self._update_buttons()
         if manual:
             self.status.setText("Looking for new uploads…")
-        links = [follow.url for follow in self.follows]
+        links = [(follow.url, list(follow.seen)) for follow in self.follows]
 
         def look() -> dict[str, list[PlaylistEntry]]:
             read = {}
-            for url in links:
+            for url, seen in links:
                 if self._cancel.is_set():
                     break
                 try:
-                    read[url] = expand_playlist(url, self.logger, CHANNEL_LOOK if CHANNEL_LINK.search(url) else 0, self._cancel)
+                    read[url] = newest(url, seen, lambda limit: expand_playlist(url, self.logger, limit, self._cancel))
                 except Exception as exc:
                     self.logger.warning("Could not look at %s: %s", url, clean_error(exc))
             return read

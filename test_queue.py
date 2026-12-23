@@ -30,7 +30,8 @@ import fallback
 import player
 import song_info
 from downloader import DownloadConfig, DownloadJob, DownloadManager, PlaylistEntry, expand_playlist, find_ffmpeg
-from media_files import PlayItem, file_title
+from follows import Upload
+from media_files import PlayItem, file_title, title_room
 
 FFMPEG = find_ffmpeg()
 LOG = logging.getLogger("test")
@@ -190,6 +191,55 @@ class WindowTest(Base):
             drop(self.dir / name)
             self.assertEqual([job.url for job in self.window.jobs], [SITE + name] if name == "links.TXT" else [])
 
+    def test_video_in_two_playlists(self) -> None:
+        links = [f"https://www.youtube.com/playlist?list=PL{name}" for name in "AB"]
+        for url in links:
+            self.window._expanded[url] = [PlaylistEntry(url=SITE + "both", playlist_title=url[-1], playlist_url=url)]
+        self.window.direct_edit.setPlainText("\n".join(links))
+        self.window.playlist_folder_check.setChecked(False)
+        self.window._reload_links()
+        self.assertEqual(len(self.window.jobs), 1)              # one file, so one download
+        self.window.playlist_folder_check.setChecked(True)
+        self.window._reload_links()
+        self.window._start()
+        self.wait(lambda: self.ran)
+        before = [(job.job_id, job.playlist_title) for job in self.window.jobs]
+        self.assertEqual([title for _id, title in before], ["A", "B"])
+        self.window._reload_links()
+        self.assertEqual([(job.job_id, job.playlist_title) for job in self.window.jobs], before)
+        self.finish()
+        self.assertEqual(self.ran, [SITE + "both"] * 2)
+        self.window._remove_jobs(self.window.jobs[:1])
+        self.window._reload_links()
+        self.assertEqual([job.playlist_title for job in self.window.jobs], ["B"])
+
+    def test_followed_upload_that_is_also_in_a_playlist(self) -> None:
+        self.patch(app, "find_ffmpeg", lambda *_args: "ffmpeg")
+        link = "https://www.youtube.com/playlist?list=PLA"
+        self.window._expanded[link] = [PlaylistEntry(url=SITE + "both", playlist_title="A", playlist_url=link)]
+        self.window.direct_edit.setPlainText(link)
+        self.window.playlist_folder_check.setChecked(True)
+        self.window._download_uploads([("Channel", Upload(SITE + "both", "Both"))], True)
+        self.finish()
+        self.assertEqual(self.ran, [SITE + "both"])         # the playlist waits for Start
+        self.assertEqual([(job.playlist_title, job.status) for job in self.window.jobs],
+                         [("A", "Queued"), ("Channel", "Completed")])
+
+    def test_missing_links_file_is_told_once(self) -> None:
+        self.window._use_links_file(str(self.dir / "gone.txt"))
+        self.window._reload_links()
+        QMessageBox.critical.assert_not_called()
+        self.assertIn("Cannot read links file", self.window.status_label.text())
+        self.window._start()
+        QMessageBox.critical.assert_called_once()
+        QMessageBox.information.assert_not_called()
+        self.links("a")
+        self.hold.set()
+        self.window._start()                # the other links still go ahead
+        self.finish()
+        self.assertEqual(self.ran, [SITE + "a"])
+        self.assertEqual(QMessageBox.critical.call_count, 2)
+
     def test_spotify_limit_is_told(self) -> None:
         url = "https://open.spotify.com/playlist/x"
         for count, told in ((99, False), (100, True)):
@@ -270,6 +320,18 @@ class SavingTest(Base):
         # The song is made from the saved video, which must still be there.
         self.assertEqual(len(list(out.glob("*.mp3"))), 1)
         self.assertEqual(sorted(out.glob("*.mp4")), videos)
+
+    @unittest.skipUnless(downloader.yt_dlp, "needs yt-dlp")
+    def test_long_titles_fit_and_both_downloaders_agree(self) -> None:
+        manager, config = DownloadManager(Queue(), LOG), DownloadConfig(output_dir=self.dir)
+        for folder in (self.dir, self.dir / ("p" * 120)):
+            for title in ("Short", "Long title " * 30, "\U0001f3b5" * 100):
+                options = manager._options(DownloadJob(1, SITE), config, folder, False)
+                with downloader.yt_dlp.YoutubeDL({"outtmpl": options["outtmpl"], "windowsfilenames": True}) as ydl:
+                    path = Path(ydl.prepare_filename({"title": title, "id": "dQw4w9WgXcQ", "ext": "mp4"}))
+                self.assertLess(len(str(path)) + len(".f137.mp4.part.aria2"), 260)
+                backup = fallback.safe_filename(title)[:title_room(folder)]
+                self.assertEqual(path.name, f"{backup} [dQw4w9WgXcQ].mp4")
 
     def test_unreadable_playlist_is_an_error(self) -> None:
         with mock.patch.object(downloader.yt_dlp.YoutubeDL, "extract_info", return_value=None), \

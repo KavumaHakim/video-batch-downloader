@@ -114,14 +114,18 @@ class KaraokeProcessor : BaseAudioProcessor() {
         Karaoke.mono.value = alikeFrames > inputAudioFormat.sampleRate * MONO_AFTER_SECONDS
     }
 
-    /** The end of the song is still inside: silence after it brings it out. */
-    override fun onQueueEndOfStream() {
-        if (held <= 0) return
-        val out = replaceOutputBuffer((held.toInt() + SIZE + HOP) * 4)
-        while (out.position() / 4 < held) hear(0f, 0f, out)
-        out.limit(held.toInt() * 4).position(0)
-        held = 0
+    /** The end of the song is still inside: silence after it brings it out, once the sound before it has been taken. */
+    override fun getOutput(): ByteBuffer {
+        if (super.isEnded() && held > 0) {
+            val out = replaceOutputBuffer((held.toInt() + SIZE + HOP) * 4)
+            while (out.position() / 4 < held) hear(0f, 0f, out)
+            out.limit(held.toInt() * 4).position(0)
+            held = 0
+        }
+        return super.getOutput()
     }
+
+    override fun isEnded(): Boolean = super.isEnded() && held <= 0
 
     private fun hear(l: Float, r: Float, out: ByteBuffer) {
         left[SIZE - HOP + waiting] = l

@@ -30,6 +30,22 @@ class SongInfoTest {
         assertEquals("Oasis" to "Wonderwall - Live", SongInfo.clean("Oasis", "Wonderwall - Live"))
     }
 
+    @Test fun leavesLabelsOutOfFileNames() {
+        for ((title, short) in mapOf(
+            "Adele - Hello (Official Video)" to "Adele - Hello", "Adele - Hello [Official Music Video] [4K]" to "Adele - Hello",
+            "Hello (Official Lyric Video) (Live)" to "Hello (Live)", "Hello (Official Live Video)" to "Hello (Live)",
+            "Hello (Remix) (Official Video HD)" to "Hello (Remix)", "Hello | Official Music Video HD" to "Hello",
+            "Hello ｜ Official Video" to "Hello", "Hello _ Official Video" to "Hello _", "Hello (M⧸V)" to "Hello",
+            "Hello Official Video" to "Hello", "Hello - Music Video" to "Hello", "Hola (Video Oficial)" to "Hola", "Hello (M/V)" to "Hello",
+            "Hello (Audio) ft. Someone" to "Hello ft. Someone", "Hello (feat. Drake) [Official Audio]" to "Hello (feat. Drake)",
+            "Hello (Official Video) [0.30-1.05]" to "Hello [0.30-1.05]",
+            "How to Make a Music Video" to "How to Make a Music Video", "Video Killed the Radio Star" to "Video Killed the Radio Star",
+            "Song (Video Game Theme)" to "Song (Video Game Theme)", "Official Trailer (2026)" to "Official Trailer (2026)",
+            "(Official Video)" to "(Official Video)", "Hello (Remastered 2011)" to "Hello (Remastered 2011)",
+            "Hello (The New Version)" to "Hello (The New Version)", "24K Magic" to "24K Magic",
+        )) assertEquals(short, SongInfo.tidyTitle(title))
+    }
+
     @Test fun namesImportedFiles() {
         assertEquals("Adele - Hello", Imports.titleFromFile("03. Adele_-_Hello.mp3"))
         assertEquals("Hello", Imports.titleFromFile("01 - Hello.flac"))

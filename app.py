@@ -15,6 +15,7 @@ import re
 import sys
 import threading
 from collections import Counter
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from queue import Empty, Queue
 from typing import Any
@@ -346,7 +347,7 @@ def setup_logger() -> logging.Logger:
     logger.setLevel(logging.INFO)
     if not logger.handlers:
         try:
-            handler: logging.Handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
+            handler: logging.Handler = RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=1, encoding="utf-8")
         except OSError:
             # A read-only or locked folder must not stop the app starting;
             # the log is lost, the app is not.
@@ -1006,6 +1007,7 @@ class MainWindow(QMainWindow):
         self._exiting = False
         self._server: QLocalServer | None = None  # hears from other copies of the app being started
         self._cleared_links: set[str] = set()     # links in the links file that are done with
+        self._links_error = ""                    # why the links file could not be read
         self._tray_hint_shown = False
         self.tray: QSystemTrayIcon | None = None
         self._ffmpeg_fetcher: FFmpegFetcher | None = None
@@ -2149,13 +2151,14 @@ class MainWindow(QMainWindow):
 
     def _collect_urls(self) -> list[str]:
         urls: list[str] = []
+        self._links_error = ""
         path_text = self.links_edit.text().strip()
         if path_text:
             try:
                 text = Path(path_text).read_text(encoding="utf-8-sig", errors="replace")
                 urls.extend(url for url in parse_urls(text) if url not in self._cleared_links)
             except OSError as exc:
-                QMessageBox.critical(self, "Cannot read links file", str(exc))
+                self._links_error = str(exc)
         urls.extend(parse_urls(self.direct_edit.toPlainText()))
         seen: set[str] = set()
         merged: list[str] = []
@@ -2173,7 +2176,10 @@ class MainWindow(QMainWindow):
         """
         if self._playlist_worker is not None:
             return
-        prior = {job.url: job for job in self.jobs}
+        prior: dict[str, list[DownloadJob]] = {}
+        for job in self.jobs:
+            prior.setdefault(job.url, []).append(job)
+        placed: set[tuple[str, str]] = set()
         self.jobs = []
         playlists = 0
         for url in self._collect_urls():
@@ -2181,31 +2187,45 @@ class MainWindow(QMainWindow):
             if entries:
                 playlists += 1
                 for entry in entries:
-                    self._add_job(prior, entry.url, title=entry.title, playlist_title=entry.playlist_title,
+                    self._add_job(prior, placed, entry.url, title=entry.title, playlist_title=entry.playlist_title,
                                   playlist_url=entry.playlist_url, playlist_index=entry.playlist_index,
                                   thumbnail=entry.thumbnail)
             else:
-                self._add_job(prior, url)
+                self._add_job(prior, placed, url)
+        if self._links_error:
+            self.status_label.setText(f"Cannot read links file: {self._links_error}")
         # A link taken out of the box leaves the batch too, unless a worker is
         # already on it.
         if self.manager.active:
-            queued = {job.url for job in self.jobs}
-            self.jobs.extend(job for job in prior.values()
-                             if job.url not in queued and job.job_id in self._submitted
+            self.jobs.extend(job for left in prior.values() for job in left
+                             if job.job_id in self._submitted
                              and job.status not in TERMINAL and not self.manager.withdraw(job.job_id))
         self.count_label.setText(self._count_text(len(self.jobs), playlists))
         self._render_jobs()
         self._feed_running_batch()
 
-    def _add_job(self, prior: dict[str, DownloadJob], url: str, title: str = "", **extra: Any) -> None:
+    def _add_job(self, prior: dict[str, list[DownloadJob]], placed: set[tuple[str, str]],
+                 url: str, title: str = "", **extra: Any) -> None:
         """Append one job, keeping the existing one for a URL already queued.
+
+        A video in two playlists is saved into the folder of each, or only once
+        when playlists get no folder.
 
         The same object is reused rather than copied: a worker thread may be
         downloading it right now, and its job id is how its progress finds its
         way back to the right card.
         """
-        old = prior.get(url)
+        folders = self.playlist_folder_check.isChecked()
+        folder = extra.get("playlist_title", "") if folders else ""
+        if (url, folder) in placed:
+            return
+        placed.add((url, folder))
+        same = prior.get(url, [])
+        # A followed channel's upload is a plain link whose job got the channel's folder.
+        old = next((job for job in same if not folders or job.playlist_title == folder
+                    or not (folder or job.playlist_url)), None)
         if old is not None:
+            same.remove(old)
             for field, value in extra.items():
                 if value:                      # only fill blanks; never undo what a download learned
                     setattr(old, field, value)
@@ -2340,15 +2360,17 @@ class MainWindow(QMainWindow):
         # The links box is the source of truth for what is queued, so the
         # finished entries have to leave it too or the next reload brings
         # them straight back.
-        self._drop_from_sources({job.url for job in self.jobs if job not in keep})
+        self._drop_from_sources([job for job in self.jobs if job.status in {"Completed", "Skipped"}])
         self.jobs = keep
         self._render_jobs()
 
-    def _drop_from_sources(self, gone: set[str]) -> None:
-        """Remove links from the box and the links file's list, and from the expansions they came from."""
-        gone = set(gone)
+    def _drop_from_sources(self, jobs: list[DownloadJob]) -> None:
+        """Remove jobs' links from the box and the links file's list, and from the expansions they came from."""
+        folders = self.playlist_folder_check.isChecked()
+        places = {(job.url, job.playlist_title if folders else "") for job in jobs}
+        gone = {job.url for job in jobs if not (folders and job.playlist_url)}
         for url, entries in list(self._expanded.items()):
-            remaining = [e for e in entries if e.url not in gone]
+            remaining = [e for e in entries if (e.url, e.playlist_title if folders else "") not in places]
             if not remaining:
                 self._expanded.pop(url, None)
                 gone.add(url)
@@ -2368,9 +2390,9 @@ class MainWindow(QMainWindow):
     def _remove_jobs(self, jobs: list[DownloadJob]) -> None:
         if self.manager.active or not jobs:
             return
-        gone = {job.url for job in jobs}
-        self._drop_from_sources(gone)
-        self.jobs = [job for job in self.jobs if job.url not in gone]
+        self._drop_from_sources(jobs)
+        gone = {job.job_id for job in jobs}
+        self.jobs = [job for job in self.jobs if job.job_id not in gone]
         self._render_jobs()
 
     def _selected_jobs(self) -> list[DownloadJob]:
@@ -2500,6 +2522,8 @@ class MainWindow(QMainWindow):
         for job in self.jobs:
             if job.url not in named or job.status not in {"Queued", *RETRYABLE}:
                 continue
+            if job.playlist_url and self.playlist_folder_check.isChecked():
+                continue                # meant for its own playlist's folder
             name, upload = named[job.url]
             job.title, job.playlist_title = job.title or upload.title, name
             job.thumbnail = job.thumbnail or upload.thumbnail
@@ -2863,6 +2887,10 @@ class MainWindow(QMainWindow):
         if self._playlist_worker is not None:
             return
         self._reload_links()
+        if self._links_error:
+            QMessageBox.critical(self, "Cannot read links file", self._links_error)
+            if not self.jobs:
+                return
         if not self.jobs:
             QMessageBox.information(self, "Nothing to download", "Add at least one valid URL via the links file or the direct links box.")
             return
