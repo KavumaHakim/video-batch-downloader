@@ -1323,9 +1323,11 @@ class PlayerWindow(QWidget):
             self._sync_timer.start()
 
     def pause(self) -> None:
-        if self._rejoin_timer.isActive():       # a lost channel: nothing plays, so give up on it
-            self.stop()
-            self.art.set_message("")
+        playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        if self.player.source().isEmpty() or self._rejoin_timer.isActive() or (self._live and not playing):
+            self.stop()             # still being looked up or connected to, or lost: give up on it
+            if not self.art.message_is_error:
+                self.art.set_message("")
             return
         self.player.pause()
         if self._companion_active:
@@ -2049,9 +2051,6 @@ class PlayerWindow(QWidget):
     def _sleep_tick(self) -> None:
         if self._sleep_at is not None and time.monotonic() >= self._sleep_at:
             self.set_sleep()
-            if self.player.source().isEmpty():
-                self.stop()             # still fetching the next stream
-                self.art.set_message("")
             self._want_play = False
             self.pause()
         self._show_sleep()
@@ -2226,7 +2225,8 @@ class PlayerWindow(QWidget):
     def closeEvent(self, event: Any) -> None:
         # Closing the window stops the sound; the queue stays for next time.
         self._want_play = False         # nor does what is still loading start behind a closed window
-        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState or self._rejoin_timer.isActive():
+        if (self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState or self._live
+                or self.player.source().isEmpty()):
             self.pause()
         if self.isFullScreen():
             self._leave_fullscreen()

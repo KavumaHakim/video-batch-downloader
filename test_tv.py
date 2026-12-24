@@ -218,6 +218,9 @@ class TvTest(unittest.TestCase):
         self.assertTrue(window._rejoin_timer.isActive())
         window.close()
         self.assertFalse(window._rejoin_timer.isActive(), "nothing starts behind a closed window")
+        window.play()
+        window.close()
+        self.assertTrue(window.player.source().isEmpty(), "nor does a channel that was still connecting")
 
         window.play()
         self.wait(lambda: on_air() and window.player.position() > 3500)
@@ -225,6 +228,16 @@ class TvTest(unittest.TestCase):
         self.assertEqual((window.current, window.items), (song, [song]), "back to the song, and the channel is not left behind it")
         self.assertEqual(window.player.playbackRate(), 2.0)
         self.assertFalse(window.speed_btn.isHidden())
+
+    def test_closed_while_looking_up(self) -> None:
+        window = player.PlayerWindow(LOG, volume=0)
+        self.addCleanup(window.shutdown)
+        with patch.object(player, "resolve_stream", lambda *_args: {"video_url": "http://127.0.0.1:9/x", "audio_url": "", "has_video": True}):
+            window.play_items([PlayItem(title="Song", page_url="https://example.invalid/song")])
+            window.close()
+            self.wait(lambda: not worker_threads.running())
+            self.app.processEvents()
+        self.assertTrue(window.player.source().isEmpty(), "a song still being looked up doesn't start behind a closed window")
 
     @unittest.skipUnless(FFMPEG, "needs FFmpeg")
     def test_channel_without_a_picture(self) -> None:
