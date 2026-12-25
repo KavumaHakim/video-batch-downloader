@@ -1,6 +1,6 @@
 """The app's own version. Keep in step with pyproject.toml and installer.iss."""
 
-APP_VERSION = "0.16.0"
+APP_VERSION = "0.17.0"
 GITHUB_REPO = "KavumaHakim/video-batch-downloader"
 
 
