@@ -17,10 +17,11 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
-from PySide6.QtCore import QLocale, Qt, Signal
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout, QWidget
+from PySide6.QtCore import QLocale, QModelIndex, Qt, Signal
+from PySide6.QtWidgets import QButtonGroup, QComboBox, QHBoxLayout, QLabel, QLineEdit, QListWidgetItem, QPushButton, QVBoxLayout, QWidget
 
 import worker_threads
+from cards import Card, CardGrid, Images
 from follows import Work
 from media_files import PlayItem
 
@@ -116,27 +117,46 @@ def usual(kind: str) -> str:
 class TvPage(QWidget):
     play_requested = Signal(object)             # a PlayItem
 
-    def __init__(self, logger: logging.Logger, path: str = "") -> None:
+    def __init__(self, logger: logging.Logger, path: str = "", images: Images | None = None) -> None:
         super().__init__()
         self.logger = logger
         self.channels: list[Channel] = []
         self._loading = ""                      # the list asked for; an answer for another one is late
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(8)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        words = QVBoxLayout()
+        words.setSpacing(0)
+        title = QLabel("Live TV")
+        title.setObjectName("title")
+        about = QLabel("Free channels from around the world.")
+        about.setObjectName("muted")
+        words.addWidget(title)
+        words.addWidget(about)
+        layout.addLayout(words)
         row = QHBoxLayout()
-        self.kind = QComboBox()
-        self.kind.setAccessibleName("Browse channels by")
-        for kind, name in KINDS.items():
-            self.kind.addItem(name, kind)
+        row.setSpacing(8)
+        self.kinds = QButtonGroup(self)
+        for number, name in enumerate(KINDS.values()):
+            chip = QPushButton(name)
+            chip.setObjectName("chip")
+            chip.setCheckable(True)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.kinds.addButton(chip, number)
+            row.addWidget(chip)
+        row.addStretch(1)
+        layout.addLayout(row)
+        row = QHBoxLayout()
+        row.setSpacing(8)
         self.group = QComboBox()
         kind, _, code = path.partition("/")
-        self.kind.setCurrentIndex(max(0, self.kind.findData(kind)))
+        self.kind = kind if kind in KINDS else "countries"
+        self.kinds.button(list(KINDS).index(self.kind)).setChecked(True)
         self._fill(code)
-        self.kind.currentIndexChanged.connect(lambda: (self._fill(), self._load()))
+        self.kinds.idClicked.connect(lambda number: self.choose_kind(list(KINDS)[number]))
         self.group.currentIndexChanged.connect(self._load)
-        row.addWidget(self.kind)
+        self.group.setMinimumWidth(230)
         row.addWidget(self.group)
         self.query = QLineEdit()
         self.query.setPlaceholderText("Find a channel, a country, or a kind such as news")
@@ -148,9 +168,7 @@ class TvPage(QWidget):
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        self.list = QListWidget()
-        self.list.setObjectName("plain")
-        self.list.setUniformItemSizes(True)     # or each letter typed measures thousands of rows again
+        self.list = CardGrid(self._card, images or Images(self), least=200, ratio=0.46, picks=False)
         self.list.setAccessibleName("Channels")
         self.list.itemActivated.connect(self._play)
         layout.addWidget(self.list, 1)
@@ -160,20 +178,32 @@ class TvPage(QWidget):
         if not self.channels:
             self._load()            # only once someone looks, and again after a failure
 
+    @staticmethod
+    def _card(index: QModelIndex) -> Card:
+        channel = index.data(Qt.ItemDataRole.UserRole)
+        return Card(channel.name, channel.detail, channel.logo, letters=channel.name.split()[0] if channel.name.strip() else "", whole=True)
+
+    def choose_kind(self, kind: str) -> None:
+        """Browse by country, category, language, or Free-TV's own list."""
+        self.kind = kind
+        self.kinds.button(list(KINDS).index(kind)).setChecked(True)
+        self._fill()
+        self._load()
+
     @property
     def path(self) -> str:
         """The chosen list, such as "countries/ug"."""
-        return f"{self.kind.currentData()}/{self.group.currentData()}"
+        return f"{self.kind}/{self.group.currentData()}"
 
     def _fill(self, code: str = "") -> None:
         """Offer the lists of the chosen kind, starting with that one."""
-        kind = self.kind.currentData()
+        kind = self.kind
         self.group.blockSignals(True)
         self.group.clear()
         for key, name in LISTS[kind].items():
             self.group.addItem(name, key)
         self.group.setCurrentIndex(max(0, self.group.findData(code if code in LISTS[kind] else usual(kind))))
-        self.group.setAccessibleName(self.kind.currentText())
+        self.group.setAccessibleName(KINDS[kind])
         self.group.blockSignals(False)
 
     def _load(self) -> None:
@@ -219,7 +249,7 @@ class TvPage(QWidget):
         self.status.setText(
             f"No free channels are listed for {self.group.currentText()}." if not self.channels else
             "No channel matches that." if not count else
-            f"{count} channel{'s' if count != 1 else ''}. Double-click one to watch. Not all of them are on air all the time.")
+            f"{count} channel{'s' if count != 1 else ''}. Click one to watch. Not all of them are on air all the time.")
 
     def _play(self, item: QListWidgetItem) -> None:
         channel = item.data(Qt.ItemDataRole.UserRole)

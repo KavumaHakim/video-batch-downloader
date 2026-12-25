@@ -12,12 +12,13 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote_plus
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QModelIndex, Qt, QThread, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout, QWidget,
 )
 
 import worker_threads
+from cards import Card, CardList, Images
 from downloader import PlaylistEntry, clean_error, expand_playlist
 from search import format_views
 
@@ -115,7 +116,7 @@ class FollowingPage(QWidget):
     download_requested = Signal(list, bool)     # [(channel, Upload)], and whether by itself
     play_requested = Signal(list)               # [Upload]
 
-    def __init__(self, path: Path, logger: logging.Logger) -> None:
+    def __init__(self, path: Path, logger: logging.Logger, images: Images | None = None) -> None:
         super().__init__()
         self.path, self.logger = path, logger
         self.follows = load(path)
@@ -124,14 +125,20 @@ class FollowingPage(QWidget):
         self._last_check = path.stat().st_mtime if path.is_file() else 0.0
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(8)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        words = QVBoxLayout()
+        words.setSpacing(0)
+        words.addWidget(self._named("Following", "title"))
+        words.addWidget(self._muted("New uploads from the people you like."))
+        layout.addLayout(words)
         row = QHBoxLayout()
         self.query = QLineEdit()
         self.query.setPlaceholderText("Name of an artist or channel, or a channel or playlist link")
         self.query.returnPressed.connect(self._find)
         row.addWidget(self.query, 1)
         self.find_btn = QPushButton("Find")
+        self.find_btn.setObjectName("primary")
         self.find_btn.clicked.connect(self._find)
         row.addWidget(self.find_btn)
         layout.addLayout(row)
@@ -143,7 +150,6 @@ class FollowingPage(QWidget):
         self.channels.itemActivated.connect(self._follow_row)
         layout.addWidget(self.channels)
         self.follow_btn = QPushButton("Follow")
-        self.follow_btn.setObjectName("primary")
         self.follow_btn.clicked.connect(lambda: self._follow_row(self.channels.currentItem()))
         layout.addWidget(self.follow_btn, 0, Qt.AlignmentFlag.AlignRight)
         self._show_channels([])
@@ -151,8 +157,8 @@ class FollowingPage(QWidget):
         columns = QHBoxLayout()
         columns.setSpacing(16)
         left = QVBoxLayout()
-        left.addWidget(QLabel("Following"))
-        left.addWidget(self._muted("Tick one to download its new uploads by itself."))
+        left.addWidget(self._named("You follow", "heading"))
+        left.addWidget(self._muted("Tick someone to save their new uploads by themselves."))
         self.list = QListWidget()
         self.list.itemChanged.connect(self._ticked)
         left.addWidget(self.list, 1)
@@ -165,13 +171,13 @@ class FollowingPage(QWidget):
         buttons.addStretch(1)
         buttons.addWidget(self.check_btn)
         left.addLayout(buttons)
-        columns.addLayout(left, 2)
-
         right = QVBoxLayout()
-        right.addWidget(QLabel("New uploads"))
-        right.addWidget(self._muted("Double-click to play. Pick some to download only those."))
-        self.news = QListWidget()
-        self.news.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.news_title = self._named("New uploads", "heading")
+        right.addWidget(self.news_title)
+        right.addWidget(self._muted("Pick some to download only those."))
+        self.news = CardList(self._card, images or Images(self))
+        self.news.setAccessibleName("New uploads")
+        self.news.cards.clicked.connect(lambda index, _action: self.play_requested.emit([index.data(Qt.ItemDataRole.UserRole)[1]]))
         self.news.itemActivated.connect(lambda item: self.play_requested.emit([item.data(Qt.ItemDataRole.UserRole)[1]]))
         self.news.itemSelectionChanged.connect(self._update_buttons)
         right.addWidget(self.news, 1)
@@ -179,17 +185,28 @@ class FollowingPage(QWidget):
         self.clear_btn = QPushButton("Clear")
         self.clear_btn.clicked.connect(self._clear_news)
         self.download_btn = QPushButton("Download all")
-        self.download_btn.setObjectName("primary")
         self.download_btn.clicked.connect(self._download)
         buttons.addWidget(self.clear_btn)
         buttons.addStretch(1)
         buttons.addWidget(self.download_btn)
         right.addLayout(buttons)
         columns.addLayout(right, 3)
+        columns.addLayout(left, 2)
         layout.addLayout(columns, 1)
-        for box in (self.channels, self.list, self.news):
+        for box in (self.channels, self.list):
             box.setObjectName("plain")
         self._refresh()
+
+    @staticmethod
+    def _card(index: QModelIndex) -> Card:
+        name, upload = index.data(Qt.ItemDataRole.UserRole)
+        return Card(upload.title, name, upload.thumbnail, buttons=(("play", "Play"),))
+
+    @staticmethod
+    def _named(text: str, name: str) -> QLabel:
+        label = QLabel(text)
+        label.setObjectName(name)
+        return label
 
     @staticmethod
     def _muted(text: str) -> QLabel:
@@ -233,6 +250,7 @@ class FollowingPage(QWidget):
         picked = len(self.news.selectedItems())
         self.download_btn.setText(f"Download {picked}" if picked else "Download all")
         self.download_btn.setEnabled(self.news.count() > 0)
+        self.news_title.setText(f"{self.news.count()} new" if self.news.count() else "Nothing new yet")
         self.clear_btn.setEnabled(self.news.count() > 0)
         self.remove_btn.setEnabled(bool(self.follows))
         self.check_btn.setEnabled(bool(self.follows) and not self._checking)

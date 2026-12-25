@@ -130,7 +130,7 @@ class TvTest(unittest.TestCase):
             self.assertTrue(asked[0].live and asked[0].page_url.startswith("http://live.example/stream"))
             page = tv.TvPage(LOG, "categories/music")
             self.assertEqual((page.group.currentText(), page.path), ("Music", "categories/music"))
-            page.kind.setCurrentIndex(page.kind.findData("languages"))
+            page.choose_kind("languages")
             self.assertIn(page.group.currentData(), tv.LISTS["languages"])
             self.wait(lambda: not worker_threads.running())
         self.assertIn(tv.TvPage(LOG, "gone/nowhere").group.currentData(), tv.LISTS["countries"])

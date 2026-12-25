@@ -29,7 +29,7 @@ There is also an **Android version**: see [android/README.md](android/README.md)
 
 ---
 
-The **Guide** tab in the app has short step-by-step guides to everything below.
+**Guide** in the app has short step-by-step guides to everything below.
 
 The app looks for a new version when it starts and twice a day while it runs,
 also from the system tray. When one is out, it tells you and shows an
@@ -39,8 +39,8 @@ also from the system tray. When one is out, it tells you and shows an
 
 ## Downloading something
 
-1. Open the **Downloads** tab.
-2. Paste one or more links into **Add links**. Separate them with new lines,
+1. Open **Downloads** in the menu on the left.
+2. Paste one or more links into the big box. Separate them with new lines,
    commas or spaces — any mixture works. You can also drag links straight from
    your browser onto the window.
 3. Press **Start download**.
@@ -77,12 +77,12 @@ you its state at a glance.
 | **Downloading** | In progress — the card shows size, speed and time left. |
 | **Waiting** | Holding off because the site is rate limiting. It will carry on by itself. |
 | **Completed** | Done. |
-| **Skipped** | That video was already in your output folder, in the format you chose. |
-| **Failed** | Something went wrong — the reason is on the card. |
+| **Already saved** | That video was already in your output folder, in the format you chose. |
+| **Didn’t finish** | Something went wrong — the reason is on the card. |
 
 **Things you can do to a card**
 
-- The button on the right changes with the state: **Retry** a failed download,
+- The button on the right changes with the state: **Try again** on one that failed,
   **Play** a finished video or song in the built-in player, or **Open** the
   folder of anything else that finished (photos, for instance).
 - **Double-click** a card to play it, or the original page if it has not
@@ -92,13 +92,13 @@ you its state at a glance.
   link or the error, retry, or remove it from the queue. Select several cards
   first and it applies to all of them.
 
-**Above the list**, the **All / Active / Done / Failed** buttons filter what you
+**Above the list**, the **All / On the way / Saved / Needs a look** buttons filter what you
 are looking at and show how many of each there are, and the thin bar underneath
-is the progress of the whole batch. **Play finished** plays everything that has
-downloaded, in order, and **Clear finished** tidies away everything that
+is the progress of the whole batch. **Play saved** plays everything that has
+downloaded, in order, and **Clear saved** tidies away everything that
 completed, taking it out of the links box too.
 
-**Retry failed** at the bottom re-runs everything that failed in one go, and
+**Try again** beside the filters re-runs everything that failed in one go, and
 tells you how many it will do. You do not have to wait for the batch to end —
 retried downloads simply join the ones already running.
 
@@ -121,14 +121,14 @@ downloading, in which case it is left to finish.
 
 ## Choosing video or audio
 
-The **Format** box at the bottom of the window decides what you end up with.
+**Save as**, under the box for links, decides what you end up with.
 
-- **Video (MP4)** — the normal choice. Use **Quality** in Settings to cap the
+- **Video (MP4)** — the normal choice. Use **Video quality** in Settings to cap the
   resolution; it is a maximum, so a lower-quality source is not stretched to
-  match. **Video codec** picks the kind of video stream:
+  match. **Video type** picks the kind of video stream:
   - **H.264** (the default) plays on every PC, phone and TV, and in the
     built-in player. YouTube offers it up to 1080p, so that is the most it
-    gives even if Quality allows more.
+    gives even if the quality allows more.
   - **Best quality (any codec)** takes the highest resolution the site has,
     usually VP9 or AV1.
   - **VP9** or **AV1** ask for that codec specifically: smaller files, and
@@ -139,7 +139,7 @@ The **Format** box at the bottom of the window decides what you end up with.
   site that does not offer them still downloads in whatever it has. VP9 and AV1 need a graphics card that decodes
   them; on a PC without one they play as a black screen, and the built-in
   player offers to convert them (see [The player](#the-player)).
-- **Audio: MP3, M4A, Opus, FLAC or WAV** — the soundtrack only. **Bitrate**
+- **Audio: MP3, M4A, Opus, FLAC or WAV** — the soundtrack only. **Music quality**
   applies to MP3, M4A and Opus; FLAC and WAV are lossless so it is ignored.
 
 Pick an audio format before downloading music, or you will get video files with
@@ -166,8 +166,8 @@ quietly falls back to downloading the single video it points at.
 
 ### Live TV
 
-**TV** has free live channels from around the world. Browse them by country,
-category or language, type to search, and double-click one to watch it.
+**Live TV** has free live channels from around the world. Browse them by country,
+category or language, type to search, and click one to watch it.
 
 The lists come from [iptv-org](https://github.com/iptv-org/iptv) and
 [Free-TV](https://github.com/Free-TV/IPTV). The app does not run the channels:
@@ -184,7 +184,7 @@ press **Follow**.
 - What is new is listed there, and the system tray shows a message when the
   window is closed. The app looks every six hours while it is running.
 - Tick a channel to have its new uploads downloaded by themselves, with your
-  current **Format** setting.
+  current **Save as** choice.
 
 ### Posts with several photos or clips
 
@@ -214,11 +214,11 @@ format first if you want music files.
 
 ## Finding videos without a link
 
-The **Search** tab searches YouTube, SoundCloud, Bilibili, Niconico and Yahoo
-Video. Type a query, pick a site, and tick the results you want, then press
-**Add selected to queue** — or double-click a single result. Pasting a link
-into the search box just adds it to the queue. **Play** streams the ticked (or
-highlighted) results in the player without downloading them, and right-clicking
+**Search** searches YouTube, SoundCloud, Bilibili, Niconico and Yahoo
+Video. Type a query, pick a site, and click the results you want, then press
+**Download** — or double-click a single result. Pasting a link
+into the search box just adds it to the queue. **Play** streams the picked
+results in the player without downloading them, and right-clicking
 a result offers the same.
 
 ---
@@ -226,8 +226,8 @@ a result offers the same.
 ## The player
 
 The app has its own player, so you can watch or listen without leaving it. It
-opens from **Player** at the top of the window, from **Play** on a finished
-card, by double-clicking a row in History, or from **Play** in Search. It also
+opens from the card in the side menu, from **Play** on a finished
+download or in History, or from **Play** in Search. It also
 opens any media file you start the app with, such as from **Open with**.
 
 - **Play / pause, seek, volume, fullscreen** — click anywhere on the progress
@@ -239,9 +239,9 @@ opens any media file you start the app with, such as from **Open with**.
   disk. The repeat button cycles off, the whole queue, or one item.
 - **Audio** shows its artwork, or a placeholder, instead of a black screen.
 - **Streaming** plays a link without downloading it. With an audio format chosen
-  in **Format**, only the sound is streamed.
+  in **Save as**, only the sound is streamed.
 - **Download** (⬇, shown while something streams) saves what's playing with
-  your current **Format** setting, and starts downloading straight away. You
+  your current **Save as** choice, and starts downloading straight away. You
   can also right-click a streamed item in the queue and choose **Download**.
 - **Shuffle** and **−10 / +10** second skip buttons sit beside the play button,
   with **playback speed** (0.5× to 2×, at the same pitch) in the row below.
@@ -256,7 +256,7 @@ opens any media file you start the app with, such as from **Open with**.
   the queue is prepared while this one plays.
 - **Radio:** right-click a YouTube item in the queue and choose **Start radio
   from this** to replace what follows it with similar songs. **Autoplay**
-  (📻 beside UP NEXT) does the same when the queue runs out, so the music keeps
+  (📻 beside **Up next**) does the same when the queue runs out, so the music keeps
   going. Turn it off to have playback stop at the end of the queue.
 
 Keys: **Space** or **K** play/pause, **←/→** skip 5 seconds, **J/L** 10 seconds,
@@ -304,13 +304,13 @@ Two settings under **Download options** handle it:
 
 - **Pause between requests** puts a gap between requests. This is the one that
   prevents the problem. `Off` goes as fast as possible.
-- **Retry if throttled** gives a refused download more goes before giving up.
+- **Tries when a site is busy** gives a refused download more goes before giving up.
 
 When it happens, the whole batch waits rather than just the one download,
 because the block is on your connection. Those cards read `Holding off`. A
 video that genuinely is unavailable still fails straight away.
 
-If it keeps happening, lower **Workers**, raise the pause, or come back later.
+If it keeps happening, lower **Downloads at once**, raise the pause, or come back later.
 
 ---
 
@@ -318,11 +318,12 @@ If it keeps happening, lower **Workers**, raise the pause, or come back later.
 
 | Setting | Does |
 |---|---|
-| **Output folder** | Where files are saved. |
-| **Quality** | Maximum video height. |
-| **Mode / Workers** | Sequential does one at a time; Parallel does up to five at once. |
-| **Skip files that already exist** | Leaves alone anything already in the output folder, so a re-run picks up where it left off. |
-| **FFmpeg path** | Only needed if you want your own FFmpeg instead of the included one. |
+| **Theme** | Light, dark, or the same as Windows. |
+| **Save to** | Where files are saved. |
+| **Video quality** | Maximum video height. |
+| **Downloads at once** | Sequential does one at a time; Parallel does up to five at once. |
+| **Skip what I already have** | Leaves alone anything already in the output folder, so a re-run picks up where it left off. |
+| **FFmpeg** | Only needed if you want your own FFmpeg instead of the included one. |
 | **Incognito** | Stops downloads being recorded in History. |
 
 Settings are saved when a download starts and when you close the app.
@@ -331,13 +332,13 @@ Settings are saved when a download starts and when you close the app.
 
 ## History and the system tray
 
-The **History** tab lists everything downloaded, with the time, title, status
-and where it went. Double-click a row to play it (or open its folder, if it is
-not something that plays), and right-click for more. **Clear** empties it.
+**History** lists everything downloaded, day by day. **Play** plays it again,
+**Show in folder** finds the file, and right-click has more. **Clear history**
+empties the list; your files stay.
 
 If you would rather it kept no list, tick **Incognito** under **Privacy** in
 Settings. While it is on, finished downloads are not added to History and
-nothing is written to the history file — the History tab says so at the top, so
+nothing is written to the history file — History says so at the top, so
 you are never left wondering why it is not filling up. Anything already in
 History stays until you clear it, and `download.log` still records activity so
 problems can be looked into.
@@ -352,7 +353,7 @@ to quit properly. If a batch is still running, it will ask before closing.
 
 | Problem | Try this |
 |---|---|
-| A download failed | Read the reason on the card, then press **Retry** — many failures are temporary. |
+| A download failed | Read the reason on the card, then press **Try again** — many failures are temporary. |
 | Lots of failures at once | The site is probably rate limiting you. See [When downloads start failing](#when-downloads-start-failing). |
 | Audio formats are not working | FFmpeg is missing. In Settings, press **Download** next to the FFmpeg path. The installer version already has it. |
 | The wrong song downloaded from a Spotify link | It matched the wrong upload. Remove that card and paste the correct video link instead. |

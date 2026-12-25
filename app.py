@@ -21,17 +21,15 @@ from queue import Empty, Queue
 from typing import Any
 from urllib.parse import urlparse
 
-from PySide6.QtCore import QByteArray, QEvent, QModelIndex, QObject, QRect, QRectF, QSize, QStandardPaths, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QModelIndex, QObject, QSize, QStandardPaths, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QAction, QBrush, QCloseEvent, QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QFont,
-    QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap,
+    QAction, QCloseEvent, QDesktopServices, QDragEnterEvent, QDropEvent, QIcon,
 )
-from PySide6.QtNetwork import QLocalServer, QLocalSocket, QNetworkAccessManager, QNetworkReply, QNetworkRequest, QSslSocket
+from PySide6.QtNetwork import QLocalServer, QLocalSocket, QSslSocket
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QDoubleSpinBox, QProgressDialog, QScrollArea, QSpinBox, QStyle, QStyledItemDelegate,
-    QStyleOptionViewItem, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget,
+    QApplication, QBoxLayout, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
+    QLabel, QLineEdit, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QDoubleSpinBox, QProgressDialog, QScrollArea, QSpinBox, QStyle, QSystemTrayIcon, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from downloader import (
@@ -44,6 +42,8 @@ import fallback
 import ffmpeg_setup
 import worker_threads
 import ytdlp_update
+import theme
+from cards import Card, CardGrid, CardList, Images, RowDelegate
 from follows import FollowingPage
 from guide import GuidePage
 from media_files import PlayItem, file_title, is_playable
@@ -71,7 +71,7 @@ UI_ASSETS = BUNDLE_DIR / "assets" / "ui"
 WINDOW_SIZE = QSize(1280, 1000)
 WINDOW_FILL = 0.92
 HISTORY_TAB = 2
-EMPTY_QUEUE = 'Paste a link above to get started. New here? <a href="Guide" style="color:#58a6ff">See how it works</a>'
+EMPTY_QUEUE = 'Paste a link above to get started. New here? <a href="Guide">See how it works</a>'
 # Most events a single poll may handle, so a busy batch cannot starve repaints.
 EVENTS_PER_TICK = 500
 # Entries kept on disk and in the History table. A few long playlists would
@@ -81,28 +81,16 @@ HISTORY_LIMIT = 2000
 QUEUE_FILTERS = ("All", "Active", "Done", "Failed")
 TERMINAL = {"Completed", "Failed", "Cancelled", "Skipped"}
 RETRYABLE = {"Failed", "Cancelled"}
-STATUS_COLORS = {
-    "Completed": "#7ee787",
-    "Skipped": "#79c0ff",
-    "Failed": "#ff7b72",
-    "Cancelled": "#ffa657",
-    "Downloading": "#58a6ff",
-    "Waiting": "#d29922",
-    "Invalid": "#8b949e",
-    "Queued": "#c9d1d9",
+# What a card says of a download, and the colour that goes with it.
+STATUS_TAGS = {
+    "Completed": ("Saved", "ok"), "Skipped": ("Already saved", "ok"), "Failed": ("Didn’t finish", "bad"),
+    "Cancelled": ("Cancelled", "warn"), "Waiting": ("Waiting", "warn"), "Invalid": ("Not a link", "bad"),
+    "Queued": ("In line", ""), "Downloading": ("Starting", ""),
 }
-TEXT = "#c9d1d9"
-MUTED = "#8b949e"
-BRIGHT = "#f0f6fc"
-# Card surfaces, kept beside the status colours they sit against.
-CARD_BG = "#161b22"
-CARD_HOVER = "#1b2129"
-CARD_SELECTED = "#1c2b3d"
-CARD_BORDER = "#2a3038"
-ART_BG = "#21262d"
-TRACK_BG = "#21262d"
-ACTION_BG = "#21262d"
-ACTION_HOVER = "#2d343d"
+FILTER_NAMES = {"All": "All", "Active": "On the way", "Done": "Saved", "Failed": "Needs a look"}
+# The side menu: a tab's name, and its icon in Windows' icon font.
+NAV = (("Downloads", 0xE896), ("Search", 0xE721), ("Live TV", 0xE7F4), ("Following", 0xEB51), ("History", 0xE81C),
+       ("Guide", 0xE82D), ("Settings", 0xE713))
 
 # Hostname fragment -> what to call it on a card.
 SOURCE_NAMES: list[tuple[str, str]] = [
@@ -154,126 +142,6 @@ SUBTITLE_CHOICES: list[tuple[str, str]] = [
     ("Embed in the video", "embed"),
     ("Embed and keep the file", "both"),
 ]
-
-
-def MONO_FONT() -> QFont:
-    font = QFont()
-    font.setFamilies(["Cascadia Mono", "Consolas", "Courier New", "monospace"])
-    font.setPointSize(9)
-    return font
-
-STYLE = """
-QMainWindow { background: #0d1117; }
-QWidget { color: #c9d1d9; font-family: "Segoe UI Variable Text", "Segoe UI", "Inter", sans-serif; font-size: 10pt; }
-QLabel, QCheckBox, QRadioButton { background: transparent; }
-
-QTabWidget::pane { border: 1px solid #30363d; border-radius: 10px; background: #161b22; top: -1px; }
-QTabBar { background: transparent; }
-QTabBar::tab { background: transparent; color: #8b949e; padding: 8px 18px; margin-right: 4px; border: none; border-bottom: 2px solid transparent; font-weight: 600; }
-QTabBar::tab:selected { color: #f0f6fc; border-bottom: 2px solid #58a6ff; }
-QTabBar::tab:hover:!selected { color: #c9d1d9; }
-
-QGroupBox { border: 1px solid #30363d; border-radius: 8px; margin-top: 16px; padding: 14px 10px 10px 10px; background: #1b2028; }
-QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 12px; top: 3px; padding: 0 6px; color: #8b949e; background: #161b22; border-radius: 4px; font-weight: 600; }
-
-QLineEdit, QPlainTextEdit, QComboBox, QSpinBox { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 6px 9px; selection-background-color: #1f6feb; selection-color: #ffffff; }
-QLineEdit:hover, QPlainTextEdit:hover, QComboBox:hover, QSpinBox:hover { border-color: #3d444d; }
-QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #58a6ff; }
-QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled { color: #6e7681; background: #12171e; }
-QComboBox::drop-down { border: none; width: 26px; subcontrol-origin: padding; subcontrol-position: center right; }
-QComboBox::down-arrow { image: url(@ui/arrow_down.png); width: 12px; height: 8px; margin-right: 6px; }
-QComboBox::down-arrow:disabled { image: url(@ui/arrow_down_dim.png); }
-QComboBox QAbstractItemView { background: #161b22; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 4px; selection-background-color: #1f6feb; outline: none; }
-QSpinBox { padding-right: 24px; }
-QSpinBox::up-button, QSpinBox::down-button { subcontrol-origin: border; width: 22px; border: none; background: transparent; border-radius: 3px; }
-QSpinBox::up-button { subcontrol-position: top right; margin: 3px 3px 0 0; }
-QSpinBox::down-button { subcontrol-position: bottom right; margin: 0 3px 3px 0; }
-QSpinBox::up-button:hover, QSpinBox::down-button:hover { background: #21262d; }
-QSpinBox::up-arrow { image: url(@ui/arrow_up.png); width: 12px; height: 8px; }
-QSpinBox::down-arrow { image: url(@ui/arrow_down.png); width: 12px; height: 8px; }
-QSpinBox::up-arrow:disabled, QSpinBox::up-arrow:off { image: url(@ui/arrow_up_dim.png); }
-QSpinBox::down-arrow:disabled, QSpinBox::down-arrow:off { image: url(@ui/arrow_down_dim.png); }
-
-QPushButton { background: #21262d; color: #e6edf3; border: 1px solid #363c45; border-radius: 6px; padding: 7px 16px; font-weight: 600; }
-QPushButton:hover { background: #2b313a; border-color: #8b949e; }
-QPushButton:pressed { background: #1c2128; }
-QPushButton:disabled { color: #545d68; background: #161b22; border-color: #21262d; }
-QPushButton#primary { background: #238636; border-color: #2ea043; color: #ffffff; }
-QPushButton#primary:hover { background: #2ea043; }
-QPushButton#primary:pressed { background: #1f7a2f; }
-QPushButton#primary:disabled { background: #1a3a22; border-color: #1a3a22; color: #5c7a63; }
-QPushButton#danger { background: #b62324; border-color: #da3633; color: #ffffff; }
-QPushButton#danger:hover { background: #da3633; }
-QPushButton#danger:disabled { background: #3a1b1b; border-color: #3a1b1b; color: #7a4a4a; }
-QPushButton#warn { background: #9e6a03; border-color: #bb8009; color: #ffffff; }
-QPushButton#warn:hover { background: #bb8009; }
-QPushButton#warn:disabled { background: #3a2c0a; border-color: #3a2c0a; color: #7a6540; }
-QPushButton#small { padding: 3px 10px; font-size: 9pt; font-weight: 500; }
-QPushButton#chip { background: transparent; color: #8b949e; border: 1px solid #30363d; border-radius: 13px; padding: 4px 14px; font-weight: 600; font-size: 9pt; }
-QPushButton#chip:hover { color: #c9d1d9; border-color: #8b949e; }
-QPushButton#chip:checked { background: #1f6feb; border-color: #58a6ff; color: #ffffff; }
-
-QFrame#panel { background: #1b2028; border: 1px solid #30363d; border-radius: 10px; }
-QFrame#panel QPlainTextEdit { background: #0d1117; }
-QListWidget#cards { background: transparent; border: none; outline: none; }
-QListWidget#cards::item { border: none; background: transparent; }
-QListWidget#cards::item:selected { background: transparent; }
-
-QListWidget#topics { background: transparent; border: none; outline: none; }
-QListWidget#topics::item { padding: 9px 12px; border-radius: 6px; }
-QListWidget#topics::item:hover { background: #1b2028; }
-QListWidget#topics::item:selected { background: #1c2b3d; color: #f0f6fc; }
-QTextBrowser#guide { background: #1b2028; border: 1px solid #30363d; border-radius: 10px; padding: 16px; }
-
-QListWidget#plain { background: #0d1117; color: #c9d1d9; border: 1px solid #30363d; border-radius: 8px; outline: none; padding: 4px; }
-QListWidget#plain::item { padding: 6px 8px; border-radius: 6px; }
-QListWidget#plain::item:hover { background: #1b2028; }
-QListWidget#plain::item:selected { background: #1c2b3d; color: #f0f6fc; }
-QListWidget::indicator { width: 16px; height: 16px; border: 1px solid #3d444d; border-radius: 4px; background: #0d1117; }
-QListWidget::indicator:checked { background: #1f6feb; border-color: #58a6ff; image: url(@ui/check.png); }
-QTableWidget { background: #0d1117; alternate-background-color: #11161d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 8px; gridline-color: #21262d; selection-background-color: #1c2b3d; selection-color: #f0f6fc; outline: none; }
-QTableWidget::item { padding: 4px 10px; border: none; }
-QTableWidget::item:hover { background: #161b22; }
-QTableWidget::item:selected { background: #1c2b3d; }
-QHeaderView { background: transparent; }
-QHeaderView::section { background: #161b22; color: #8b949e; border: none; border-bottom: 1px solid #30363d; padding: 7px 10px; font-weight: 600; font-size: 9pt; }
-QHeaderView::section:first { border-top-left-radius: 8px; }
-QHeaderView::section:last { border-top-right-radius: 8px; }
-QTableCornerButton::section { background: #161b22; border: none; }
-
-QProgressBar { background: #21262d; border: none; border-radius: 5px; text-align: center; color: #e6edf3; font-size: 9pt; min-height: 12px; max-height: 12px; }
-QProgressBar::chunk { background: #58a6ff; border-radius: 5px; }
-
-QCheckBox { spacing: 8px; }
-QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid #3d444d; border-radius: 4px; background: #0d1117; }
-QCheckBox::indicator:hover { border-color: #8b949e; }
-QCheckBox::indicator:checked { background: #1f6feb; border-color: #58a6ff; image: url(@ui/check.png); }
-QCheckBox::indicator:checked:hover { background: #388bfd; }
-QTableWidget::indicator { width: 16px; height: 16px; border: 1px solid #3d444d; border-radius: 4px; background: #0d1117; }
-QTableWidget::indicator:hover { border-color: #8b949e; }
-QTableWidget::indicator:checked { background: #1f6feb; border-color: #58a6ff; image: url(@ui/check.png); }
-
-QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
-QScrollBar::handle:vertical { background: #30363d; border-radius: 4px; min-height: 24px; }
-QScrollBar::handle:vertical:hover { background: #484f58; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; height: 0; }
-QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
-QScrollBar::handle:horizontal { background: #30363d; border-radius: 4px; min-width: 24px; }
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal, QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; width: 0; }
-
-QLabel#title { font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif; font-size: 20pt; font-weight: 600; color: #f0f6fc; letter-spacing: -0.3px; }
-QLabel#muted { color: #8b949e; }
-QLabel#mono { font-family: "Cascadia Mono", "Consolas", monospace; font-size: 9pt; }
-
-QMenu { background: #161b22; color: #e6edf3; border: 1px solid #30363d; border-radius: 8px; padding: 6px; }
-QMenu::item { padding: 6px 22px; border-radius: 4px; }
-QMenu::item:selected { background: #1f6feb; color: #ffffff; }
-QMenu::separator { height: 1px; background: #30363d; margin: 4px 8px; }
-
-QToolTip { background: #161b22; color: #e6edf3; border: 1px solid #30363d; padding: 5px 8px; border-radius: 4px; }
-QMessageBox, QDialog { background: #161b22; }
-QMessageBox QLabel { color: #e6edf3; }
-"""
 
 
 _CRASH_HANDLE = None    # kept alive: faulthandler writes to it as the process dies
@@ -363,7 +231,7 @@ def setup_logger() -> logging.Logger:
 # bad settings.json can never stop the window opening.
 _SETTING_TYPES: dict[str, str] = {
     **dict.fromkeys(("output_folder", "quality", "video_codec", "format", "audio_quality", "subtitles",
-                     "subtitle_langs", "mode", "spotify_source", "ffmpeg_path", "player_equalizer", "tv_list"), "str"),
+                     "subtitle_langs", "mode", "spotify_source", "ffmpeg_path", "player_equalizer", "tv_list", "theme"), "str"),
     **dict.fromkeys(("workers", "playlist_limit", "rate_limit_retries", "search_limit",
                      "player_volume"), "int"),
     **dict.fromkeys(("skip_existing", "playlists", "playlist_folders", "spotify", "incognito",
@@ -483,32 +351,30 @@ def job_detail(job: DownloadJob) -> str:
         if job.clip and not job.downloaded_bytes and not job.converting:
             return "Fetching that part…"
         if job.converting:
-            return f"{job.progress:>4.0%}  Converting to H.264" if job.progress else "Converting to H.264…"
+            return "Converting to H.264"
         if job.total_bytes:
             amount = f"{format_bytes(job.downloaded_bytes)} / {format_bytes(job.total_bytes)}"
-            percent = f"{job.progress:.0%}"
         else:
-            amount, percent = format_bytes(job.downloaded_bytes), "…"
-        speed = f"{format_bytes(job.speed)}/s" if job.speed else "—"
-        return f"{percent:>4}  {amount} • {speed} • ETA {format_eta(job.eta)}"
+            amount = format_bytes(job.downloaded_bytes)
+        parts = [amount]
+        if job.speed:
+            parts += [f"{format_bytes(job.speed)}/s", f"{format_eta(job.eta)} left"]
+        return "  ·  ".join(parts)
     if job.status == "Completed":
         if job.media_count > 1:
-            done = f"Done  •  {job.media_count} files"
+            done = f"{job.media_count} files"
         else:
-            size = format_bytes(job.total_bytes or job.downloaded_bytes)
-            done = f"Done  •  {size}" if job.total_bytes or job.downloaded_bytes else "Done"
-        return f"{done}  •  no subtitles" if job.note else done
+            done = format_bytes(job.total_bytes or job.downloaded_bytes) if job.total_bytes or job.downloaded_bytes else ""
+        return "  ·  ".join(filter(None, (done, "no subtitles" if job.note else "")))
     if job.status == "Skipped":
-        return "Already downloaded"
+        return "It was already in your folder"
     if job.status == "Waiting":
-        return "Holding off — the site is rate limiting"
-    if job.status == "Cancelled":
-        return "Cancelled"
+        return "The site asked us to slow down. Trying again soon"
     if job.status == "Invalid":
-        return "Not a valid http(s) URL"
+        return "Check the address and paste it again"
     if job.status == "Failed":
         return job.error or "Failed"
-    return "Waiting…"
+    return ""
 
 
 def default_output_dir() -> str:
@@ -736,247 +602,48 @@ class AppUpdateDownloader(QThread):
             self.succeeded.emit(str(path))
 
 
-class JobCardDelegate(QStyledItemDelegate):
-    """Draws a download as a card.
+class QuietLabel(QLabel):
+    """There only while it says something."""
 
-    Every card is painted, not built: a queue of a few thousand videos would
-    otherwise mean tens of thousands of widgets, and only the handful on
-    screen are ever drawn this way.
-    """
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self.setVisible(bool(text))
 
-    HEIGHT = 92
-    PAD = 11
-    ART = QSize(104, 58)
-    ACTION = QSize(74, 25)
-    PILL = 20
 
-    def __init__(self, window: MainWindow) -> None:
-        super().__init__(window)
-        self.window = window
-        self._hovered = -1          # job id the pointer is over
+class QuietButton(QPushButton):
+    """There only while it can be used."""
 
-    # -------------------------------------------------------------- geometry
-    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
-        return QSize(0, self.HEIGHT)
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.setEnabled(False)
 
-    def _job(self, index: QModelIndex) -> DownloadJob | None:
-        return self.window.jobs_by_id.get(index.data(Qt.ItemDataRole.UserRole))
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange:
+            self.setVisible(self.isEnabled())
 
-    def _art_rect(self, card: QRect) -> QRect:
-        return QRect(card.left() + self.PAD,
-                     card.top() + (card.height() - self.ART.height()) // 2,
-                     self.ART.width(), self.ART.height())
 
-    def _action_rect(self, card: QRect) -> QRect:
-        # Sits under the status pill, so both share one right-hand column.
-        return QRect(card.right() - self.PAD - self.ACTION.width(),
-                     card.top() + self.PAD + self.PILL + 8,
-                     self.ACTION.width(), self.ACTION.height())
+class Columns(QWidget):
+    """Two columns side by side, or one under the other in a narrow window."""
 
-    @staticmethod
-    def _action_for(job: DownloadJob) -> str:
-        if job.status in RETRYABLE:
-            return "Retry"
-        if job.status in {"Completed", "Skipped"} and job.output_path:
-            return "Play" if is_playable(job.output_path) else "Open"
-        return ""
+    def __init__(self) -> None:
+        super().__init__()
+        self._box = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        self._box.setContentsMargins(0, 0, 10, 0)
+        self._box.setSpacing(16)
+        self.sides = []
+        for _ in range(2):
+            side = QVBoxLayout()
+            side.setSpacing(16)
+            self._box.addLayout(side, 1)
+            self.sides.append(side)
 
-    # --------------------------------------------------------------- painting
-    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
-        """Draw one card, and never let a failure escape.
-
-        An exception raised between save() and restore() leaves the painter's
-        state stack unbalanced, and a card is redrawn constantly while a batch
-        runs, so one bad frame would compound. In a windowed build the usual
-        traceback goes nowhere, so it is logged rather than lost.
-        """
-        painter.save()
-        try:
-            self._paint_card(painter, option, index)
-        except Exception:
-            self.window.logger.exception("Failed to draw a download card")
-        finally:
-            painter.restore()
-
-    def _paint_card(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
-        job = self._job(index)
-        if job is None:
-            return
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        card = option.rect.adjusted(4, 3, -4, -3)
-        hovered = job.job_id == self._hovered
-        selected = bool(option.state & QStyle.StateFlag.State_Selected)
-
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(card), 10, 10)
-        painter.fillPath(path, QBrush(QColor(CARD_SELECTED if selected
-                                             else CARD_HOVER if hovered else CARD_BG)))
-        painter.setPen(QPen(QColor(CARD_BORDER), 1))
-        painter.drawPath(path)
-        # A tint down the left edge carries the status at a glance.
-        accent = QColor(STATUS_COLORS.get(job.status, MUTED))
-        edge = QPainterPath()
-        edge.addRoundedRect(QRectF(card.left(), card.top() + 10, 3.0, card.height() - 20), 1.5, 1.5)
-        painter.fillPath(edge, QBrush(accent))
-
-        self._paint_art(painter, self._art_rect(card), job)
-
-        small = painter.font()
-        small.setPointSize(max(7, small.pointSize() - 1))
-        small_metrics = QFontMetrics(small)
-        action = self._action_for(job)
-        # The pill and the action share one right-hand column, so the text
-        # beside them is cut to the same width on every line.
-        pill_width = small_metrics.horizontalAdvance(job.status) + 18
-        column = max(pill_width, self.ACTION.width() if action else 0)
-        text_left = self._art_rect(card).right() + self.PAD
-        width = max(60, card.right() - self.PAD - column - 12 - text_left)
-        # Anchored from both edges rather than stacked downwards: the font a
-        # machine actually has decides these heights, and a taller one must
-        # not push a line out of the card.
-        title_font = painter.font()
-        title_font.setBold(True)
-        metrics = QFontMetrics(title_font)
-        line = small_metrics.height()
-        progress_top = card.bottom() - self.PAD - 5
-        meta_top = progress_top - 7 - line
-        title_top = card.top() + self.PAD
-
-        painter.setPen(QColor(BRIGHT))
-        painter.setFont(title_font)
-        painter.drawText(QRect(text_left, title_top, width, min(metrics.height(), meta_top - title_top)),
-                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                         metrics.elidedText(job.title or job.url, Qt.TextElideMode.ElideRight, width))
-
-        # Where it came from, then how it is going, on one line in two
-        # colours so a failure still stands out without its own row.
-        small.setBold(False)
-        painter.setFont(small)
-        source = self._subtitle(job) + "  ·  "
-        source_width = min(small_metrics.horizontalAdvance(source), width)
-        painter.setPen(QColor(MUTED))
-        painter.drawText(QRect(text_left, meta_top, source_width, line),
-                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                         small_metrics.elidedText(source, Qt.TextElideMode.ElideRight, source_width))
-        detail_width = width - source_width
-        if detail_width > 30:
-            painter.setPen(QColor(STATUS_COLORS["Failed"] if job.status == "Failed" else TEXT))
-            painter.drawText(QRect(text_left + source_width, meta_top, detail_width, line),
-                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                             small_metrics.elidedText(job_detail(job), Qt.TextElideMode.ElideRight, detail_width))
-
-        self._paint_progress(painter, QRect(text_left, progress_top, width, 5), job, accent)
-
-        self._paint_status(painter, card, job, accent, small_metrics, pill_width)
-        if action:
-            self._paint_action(painter, self._action_rect(card), action, hovered)
-
-    def _subtitle(self, job: DownloadJob) -> str:
-        bits = []
-        if job.playlist_title:
-            bits.append(job.playlist_title)
-        if job.clip:
-            bits.append(f"only {clip_label(job.clip)}")
-        if job.media_count > 1:
-            bits.append(f"{job.media_count} files")
-        bits.append(source_label(job.url))
-        return "  ·  ".join(bits)
-
-    def _paint_art(self, painter: QPainter, rect: QRect, job: DownloadJob) -> None:
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(rect), 6, 6)
-        painter.fillPath(path, QBrush(QColor(ART_BG)))
-        pixmap = self.window.thumbnail_for(job)
-        if pixmap is None and job.thumbnail:
-            # Fetched when a card is actually drawn, so a playlist of hundreds
-            # does not open hundreds of connections for artwork nobody can see.
-            self.window.want_thumbnail_soon(job.thumbnail)
-        if pixmap is not None and not pixmap.isNull():
-            painter.save()
-            painter.setClipPath(path)
-            painter.drawPixmap(rect, pixmap)
-            painter.restore()
-            return
-        # Nothing to show yet: the first letter stands in for the artwork.
-        painter.setPen(QColor(MUTED))
-        letter = painter.font()
-        letter.setPointSize(16)
-        letter.setBold(True)
-        painter.setFont(letter)
-        initial = (job.title or job.url).strip()
-        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter,
-                         initial[:1].upper() if initial else "?")
-
-    def _paint_progress(self, painter: QPainter, rect: QRect, job: DownloadJob, accent: QColor) -> None:
-        track = QPainterPath()
-        track.addRoundedRect(QRectF(rect), 2.5, 2.5)
-        painter.fillPath(track, QBrush(QColor(TRACK_BG)))
-        if job.status in {"Completed", "Skipped"}:
-            fraction = 1.0
-        elif job.status == "Downloading" and not job.total_bytes:
-            fraction = 0.0        # size unknown; the detail line carries it
-        else:
-            fraction = max(0.0, min(1.0, job.progress))
-        if fraction <= 0:
-            return
-        filled = QPainterPath()
-        filled.addRoundedRect(QRectF(rect.adjusted(0, 0, -int(rect.width() * (1 - fraction)), 0)), 2.5, 2.5)
-        painter.fillPath(filled, QBrush(accent))
-
-    def _paint_status(self, painter: QPainter, card: QRect, job: DownloadJob,
-                      accent: QColor, metrics: QFontMetrics, width: int) -> None:
-        text = job.status
-        # Tall enough for descenders in whatever font this machine has.
-        height = max(self.PILL, metrics.height() + 2)
-        rect = QRect(card.right() - self.PAD - width, card.top() + self.PAD, width, height)
-        pill = QPainterPath()
-        pill.addRoundedRect(QRectF(rect), 10, 10)
-        tint = QColor(accent)
-        tint.setAlpha(38)
-        painter.fillPath(pill, QBrush(tint))
-        painter.setPen(QColor(accent))
-        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
-
-    def _paint_action(self, painter: QPainter, rect: QRect, text: str, hovered: bool) -> None:
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(rect), 6, 6)
-        painter.fillPath(path, QBrush(QColor(ACTION_HOVER if hovered else ACTION_BG)))
-        painter.setPen(QPen(QColor(CARD_BORDER), 1))
-        painter.drawPath(path)
-        painter.setPen(QColor(BRIGHT if hovered else TEXT))
-        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
-
-    # ----------------------------------------------------------- interaction
-    def editorEvent(self, event: QEvent, model: Any, option: QStyleOptionViewItem,
-                    index: QModelIndex) -> bool:
-        job = self._job(index)
-        if job is None:
-            return False
-        if event.type() == QEvent.Type.MouseMove:
-            if self._hovered != job.job_id:
-                # Only the card being left and the one being entered change.
-                # Repainting the whole viewport here meant redrawing every
-                # visible card for each mouse move, which is most of them
-                # while scrolling a long queue.
-                previous, self._hovered = self._hovered, job.job_id
-                self.window.repaint_job(previous)
-                self.window.repaint_job(job.job_id)
-            return False
-        if event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
-            card = option.rect.adjusted(4, 3, -4, -3)
-            action = self._action_for(job)
-            if action and self._action_rect(card).contains(event.pos()):
-                self.window.card_action(job, action)
-                return True
-        return False
+    def resizeEvent(self, event: Any) -> None:
+        self._box.setDirection(QBoxLayout.Direction.LeftToRight if self.width() >= 860 else QBoxLayout.Direction.TopToBottom)
+        super().resizeEvent(event)
 
 
 class MainWindow(QMainWindow):
-    JOB_COLS = ("#", "Video", "Progress", "Details", "Status", "")
-    HIST_COLS = ("Time", "Title", "Status", "URL", "Output / Error")
-    SEARCH_COLS = ("", "", "Title", "Uploader", "Duration", "Views")
-    THUMB_SIZE = QSize(96, 54)
-
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Video Batch Downloader")
@@ -1027,14 +694,12 @@ class MainWindow(QMainWindow):
         self._expanded: dict[str, list[PlaylistEntry]] = {}
         self._not_playlists: set[str] = set()
         self._playlist_worker: PlaylistWorker | None = None
-        self._net = QNetworkAccessManager(self)
-        self._thumb_cache: dict[str, QPixmap] = {}
-        self._thumb_pending: set[str] = set()
-        self._thumb_wanted: set[str] = set()
+        self.images = Images(self)
         self._player: Any = None                  # the player window, made on first use
         self._player_volume = int(self.settings.get("player_volume", 80))
         self._player_equalizer = self.settings.get("player_equalizer", "")
 
+        self._use_theme()
         self._build_ui()
         self._build_tray()
         self._check_tools()
@@ -1060,15 +725,6 @@ class MainWindow(QMainWindow):
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(250)
         self._refresh_timer.timeout.connect(self._render_jobs)
-        # Likewise for artwork arriving: repaint once, not once per image.
-        self._thumb_fetch_timer = QTimer(self)
-        self._thumb_fetch_timer.setSingleShot(True)
-        self._thumb_fetch_timer.setInterval(60)
-        self._thumb_fetch_timer.timeout.connect(self._fetch_wanted_thumbnails)
-        self._thumb_timer = QTimer(self)
-        self._thumb_timer.setSingleShot(True)
-        self._thumb_timer.setInterval(120)
-        self._thumb_timer.timeout.connect(lambda: self.jobs_list.viewport().update())
         # The counts and chips do not need redrawing for every event a busy
         # batch produces; a few times a second reads the same to a person.
         self._summary_timer = QTimer(self)
@@ -1083,6 +739,7 @@ class MainWindow(QMainWindow):
         self._history_timer.setInterval(1500)
         self._history_timer.timeout.connect(self._settle_history)
         self.tabs.currentChanged.connect(self._tab_changed)
+        QApplication.styleHints().colorSchemeChanged.connect(self._windows_theme_changed)
 
         self._poll = QTimer(self)
         self._poll.setInterval(100)
@@ -1124,98 +781,159 @@ class MainWindow(QMainWindow):
         if not self._placed:
             self._placed = True
             self._fit_to_screen()
+            self.direct_edit.setFocus()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
         root = QWidget()
         self.setCentralWidget(root)
-        layout = QVBoxLayout(root)
-        layout.setContentsMargins(20, 16, 20, 14)
-        layout.setSpacing(10)
+        outer = QHBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self._build_side())
+        main = QVBoxLayout()
+        main.setContentsMargins(28, 22, 22, 14)
+        main.setSpacing(12)
+        outer.addLayout(main, 1)
 
-        title = QLabel("Video Batch Downloader")
-        title.setObjectName("title")
         # Hidden unless something is actually wrong; _check_tools decides.
         self.tool_label = QLabel()
-        self.tool_label.setObjectName("muted")
         self.tool_label.setWordWrap(True)
         self.tool_label.setVisible(False)
-        title_row = QHBoxLayout()
-        title_row.addWidget(title, 1)
-        player_btn = QPushButton("Player")
-        player_btn.setToolTip("Open the media player")
-        player_btn.clicked.connect(self.show_player)
-        # Stays until the update is installed or skipped, for whoever said Later.
-        self.update_btn = QPushButton()
-        self.update_btn.setObjectName("primary")
-        self.update_btn.setVisible(False)
-        self.update_btn.clicked.connect(lambda: self._offer_app_update())
-        title_row.addWidget(self.update_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        title_row.addWidget(player_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        layout.addLayout(title_row)
-        layout.addWidget(self.tool_label)
+        main.addWidget(self.tool_label)
 
         self.tabs = QTabWidget()
+        self.tabs.tabBar().hide()               # the side menu stands in for it
         self.tabs.addTab(self._build_downloads_tab(), "Downloads")
         self.tabs.addTab(self._build_search_tab(), "Search")
         self.tabs.addTab(self._build_history_tab(), "History")
-        self.tabs.addTab(self._scrollable(self._build_settings_tab()), "Settings")
-        self.following = FollowingPage(FOLLOWS_FILE, self.logger)
+        self.tabs.addTab(self._build_settings_tab(), "Settings")
+        self.following = FollowingPage(FOLLOWS_FILE, self.logger, self.images)
         self.following.found.connect(self._new_uploads)
         self.following.download_requested.connect(self._download_uploads)
         self.following.play_requested.connect(
             lambda uploads: self.play([self._stream_item(u.url, u.title, u.thumbnail) for u in uploads]))
         self.tabs.addTab(self.following, "Following")
-        self.tv = TvPage(self.logger, self.settings.get("tv_list", ""))
+        self.tv = TvPage(self.logger, self.settings.get("tv_list", ""), self.images)
         self.tv.play_requested.connect(lambda channel: self.play([channel]))
-        self.tabs.addTab(self.tv, "TV")
-        guide = GuidePage()
-        guide.open_requested.connect(self._open_place)
-        self.tabs.addTab(guide, "Guide")
-        layout.addWidget(self.tabs, 1)
+        self.tabs.addTab(self.tv, "Live TV")
+        self.guide = GuidePage()
+        self.guide.open_requested.connect(self._open_place)
+        self.tabs.addTab(self.guide, "Guide")
+        self.tabs.currentChanged.connect(lambda index: self.nav[self.tabs.tabText(index)].setChecked(True))
+        self.nav["Downloads"].setChecked(True)
+        main.addWidget(self.tabs, 1)
 
-        bottom = QHBoxLayout()
-        self.summary_label = QLabel()
-        self.summary_label.setObjectName("muted")
-        bottom.addWidget(self.summary_label, 1)
-        format_label = QLabel("Format")
-        format_label.setObjectName("muted")
-        bottom.addWidget(format_label)
-        self.format_box = QComboBox()
-        for label, _codec in FORMAT_CHOICES:
-            self.format_box.addItem(label)
-        self.format_box.setCurrentText(self.settings.get("format", FORMAT_CHOICES[0][0]))
-        self.format_box.setMinimumWidth(130)
-        self.format_box.setToolTip("Audio formats extract the soundtrack with FFmpeg")
-        self.format_box.currentTextChanged.connect(self._format_changed)
-        bottom.addWidget(self.format_box)
-        self.retry_btn = QPushButton("Retry failed")
-        self.retry_btn.setObjectName("warn")
-        self.retry_btn.setEnabled(False)
-        self.retry_btn.clicked.connect(self._retry_failed)
-        self.start_btn = QPushButton("Start download")
-        self.start_btn.setObjectName("primary")
-        self.start_btn.clicked.connect(self._start)
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setObjectName("danger")
-        self.cancel_btn.setEnabled(False)
-        self.cancel_btn.clicked.connect(self._cancel)
-        for btn in (self.retry_btn, self.start_btn, self.cancel_btn):
-            btn.setMinimumWidth(120)
-            bottom.addWidget(btn)
-        layout.addLayout(bottom)
-
-        status_row = QHBoxLayout()
-        self.status_label = QLabel("Ready")
+        self.status_label = QuietLabel()
         self.status_label.setObjectName("muted")
-        status_row.addWidget(self.status_label, 1)
-        self.format_hint = QLabel()
-        self.format_hint.setObjectName("muted")
-        self.format_hint.setVisible(False)
-        status_row.addWidget(self.format_hint)
-        layout.addLayout(status_row)
+        main.addWidget(self.status_label)
+        self.status_label.hide()
+        self._show_news_count()
         self._format_changed()
         self._update_summary()
+
+    def _build_side(self) -> QFrame:
+        side = QFrame()
+        side.setObjectName("side")
+        side.setFixedWidth(224)
+        layout = QVBoxLayout(side)
+        layout.setContentsMargins(14, 22, 14, 16)
+        layout.setSpacing(4)
+        top = QHBoxLayout()
+        top.setContentsMargins(6, 0, 0, 16)
+        top.setSpacing(10)
+        logo = QLabel()
+        logo.setPixmap(app_icon().pixmap(QSize(36, 36)))
+        top.addWidget(logo)
+        name = QLabel("Video Batch\nDownloader")
+        name.setObjectName("brand")
+        top.addWidget(name, 1)
+        layout.addLayout(top)
+        self.nav: dict[str, QPushButton] = {}
+        for text, _glyph in NAV:
+            button = QPushButton(f"  {text}")
+            button.setObjectName("nav")
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            button.setIconSize(QSize(20, 20))
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(lambda _=False, n=text: self._open_place(n))
+            layout.addWidget(button)
+            self.nav[text] = button
+        self.news_badge = QLabel()
+        self.news_badge.setObjectName("badge")
+        self.news_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        row = QHBoxLayout(self.nav["Following"])
+        row.addWidget(self.news_badge, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        layout.addSpacing(14)
+        self.now_btn = QPushButton()
+        self.now_btn.setObjectName("now")
+        self.now_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.now_btn.clicked.connect(self.show_player)
+        layout.addWidget(self.now_btn)
+        self._show_playing()
+        layout.addStretch(1)
+        # Stays until the update is installed or skipped, for whoever said Later.
+        self.update_btn = QPushButton()
+        self.update_btn.setObjectName("primary")
+        self.update_btn.setVisible(False)
+        self.update_btn.clicked.connect(lambda: self._offer_app_update())
+        layout.addWidget(self.update_btn)
+        self._paint_nav()
+        return side
+
+    def _paint_nav(self) -> None:
+        for name, glyph in NAV:
+            self.nav[name].setIcon(theme.glyph_icon(chr(glyph), theme.C["ink"], theme.C["softink"]))
+
+    def _show_playing(self) -> None:
+        """What the player is on, in the side menu."""
+        item = self._player.current if self._player is not None else None
+        lines = [item.title, "Playing" if self._player.is_playing else "Paused"] if item else ["Player", "Nothing playing"]
+        metrics = self.now_btn.fontMetrics()
+        self.now_btn.setText("\n".join(metrics.elidedText(line, Qt.TextElideMode.ElideRight, 160) for line in lines).replace("&", "&&"))
+        self.now_btn.setToolTip(f"Open the player: {item.title}" if item else "Open the player")
+
+    # --------------------------------------------------------------- theme
+    def _use_theme(self) -> None:
+        theme.apply(QApplication.instance(), self.settings.get("theme", "light"), UI_ASSETS)
+
+    def _theme_changed(self) -> None:
+        self.settings["theme"] = self.theme_box.currentData()
+        self._save_settings()
+        self._use_theme()
+        self._repaint_theme()
+
+    def _windows_theme_changed(self, _scheme: Any = None) -> None:
+        if self.settings.get("theme") == "system" and not self._exiting:
+            theme.apply(QApplication.instance(), "system", UI_ASSETS)
+            self._repaint_theme()
+
+    def _repaint_theme(self) -> None:
+        self._paint_nav()
+        self.guide.refresh()
+        if self._player is not None:
+            self._player.use_theme()
+
+    @staticmethod
+    def _page(title: str, about: str = "") -> tuple[QWidget, QVBoxLayout, QHBoxLayout, QLabel]:
+        """A screen with its name on top: (page, its layout, the row the name is in, the line under it)."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        top = QHBoxLayout()
+        words = QVBoxLayout()
+        words.setSpacing(0)
+        name = QLabel(title)
+        name.setObjectName("title")
+        line = QLabel(about)
+        line.setObjectName("muted")
+        words.addWidget(name)
+        words.addWidget(line)
+        top.addLayout(words, 1)
+        layout.addLayout(top)
+        return page, layout, top, line
 
     def _open_place(self, name: str) -> None:
         """Show a tab by its name, or the player."""
@@ -1223,84 +941,100 @@ class MainWindow(QMainWindow):
             self.show_player()
             return
         for index in range(self.tabs.count()):
-            if self.tabs.tabText(index).split(" (")[0] == name:
+            if self.tabs.tabText(index) == name:
                 self.tabs.setCurrentIndex(index)
 
     def _build_downloads_tab(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
+        page, layout, top, self.summary_label = self._page("Downloads")
 
-        # --- adding links: a compact bar that gets out of the way -----------
-        self.add_panel = QFrame()
-        self.add_panel.setObjectName("panel")
-        sl = QVBoxLayout(self.add_panel)
-        sl.setContentsMargins(12, 10, 12, 10)
-        sl.setSpacing(8)
-
+        # --- adding links ---------------------------------------------------
+        hero = QFrame()
+        hero.setObjectName("hero")
+        body = QVBoxLayout(hero)
+        body.setContentsMargins(20, 16, 20, 18)
+        body.setSpacing(10)
         head = QHBoxLayout()
-        head.setSpacing(8)
-        self.add_toggle = QToolButton()
-        self.add_toggle.setText("Add links")
-        self.add_toggle.setCheckable(True)
-        self.add_toggle.setChecked(True)
-        self.add_toggle.setAutoRaise(True)
-        self.add_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.add_toggle.setArrowType(Qt.ArrowType.DownArrow)
-        self.add_toggle.toggled.connect(self._toggle_add_panel)
-        head.addWidget(self.add_toggle)
-        self.count_label = QLabel("Nothing queued yet")
-        self.count_label.setObjectName("muted")
-        head.addWidget(self.count_label, 1)
-        self.file_toggle = QToolButton()
-        self.file_toggle.setText("From a file")
-        self.file_toggle.setCheckable(True)
-        self.file_toggle.setAutoRaise(True)
-        self.file_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.file_toggle.setArrowType(Qt.ArrowType.RightArrow)
-        self.file_toggle.toggled.connect(self._toggle_file_source)
-        head.addWidget(self.file_toggle)
-        sl.addLayout(head)
-
-        self.add_body = QWidget()
-        body = QVBoxLayout(self.add_body)
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(8)
+        ask = QLabel("What would you like to save?")
+        ask.setObjectName("heading")
+        head.addWidget(ask, 1)
+        self.count_label = QLabel()
+        self.count_label.setObjectName("light")
+        head.addWidget(self.count_label)
+        body.addLayout(head)
         self.direct_edit = QPlainTextEdit()
+        ask.setBuddy(self.direct_edit)
         self.direct_edit.setPlaceholderText(
-            "Paste links — a video, a playlist, a channel, an Instagram post, a Spotify album…")
-        self.direct_edit.setFixedHeight(76)
+            "Paste links here, as many as you like. Videos, songs, playlists and channels all work.")
+        self.direct_edit.setFixedHeight(74)
         self.direct_edit.textChanged.connect(lambda: self._reload_timer.start())
         body.addWidget(self.direct_edit)
 
         self.file_row = QWidget()
-        grid = QGridLayout(self.file_row)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(8)
+        line = QHBoxLayout(self.file_row)
+        line.setContentsMargins(0, 0, 0, 0)
+        line.setSpacing(8)
         self.links_edit = QLineEdit()
         self.links_edit.setPlaceholderText("Choose a .txt file of links, or drop one onto the window")
         self.links_edit.editingFinished.connect(self._reload_links)
         self.links_edit.textChanged.connect(lambda _text: self._cleared_links.clear())
         browse = QPushButton("Browse")
+        browse.setObjectName("ghost")
         browse.clicked.connect(self._browse_links)
         self.links_clear_btn = QPushButton("Clear")
+        self.links_clear_btn.setObjectName("ghost")
         self.links_clear_btn.clicked.connect(self._clear_links_file)
-        grid.addWidget(self.links_edit, 0, 0)
-        grid.addWidget(browse, 0, 1)
-        grid.addWidget(self.links_clear_btn, 0, 2)
-        grid.setColumnStretch(0, 1)
+        line.addWidget(self.links_edit, 1)
+        line.addWidget(browse)
+        line.addWidget(self.links_clear_btn)
         self.file_row.setVisible(False)
         body.addWidget(self.file_row)
-        sl.addWidget(self.add_body)
-        layout.addWidget(self.add_panel)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        save_as = QLabel("Save as")
+        bar.addWidget(save_as)
+        self.format_box = QComboBox()
+        save_as.setBuddy(self.format_box)
+        for label, _codec in FORMAT_CHOICES:
+            self.format_box.addItem(label)
+        self.format_box.setCurrentText(self.settings.get("format", FORMAT_CHOICES[0][0]))
+        self.format_box.setMinimumWidth(140)
+        self.format_box.setToolTip("Audio formats extract the soundtrack with FFmpeg")
+        self.format_box.currentTextChanged.connect(self._format_changed)
+        bar.addWidget(self.format_box)
+        self.clip_btn = QPushButton("Only a part…")
+        self.clip_btn.setObjectName("ghost")
+        self.clip_btn.setToolTip("Save only part of the selected video, from one time to another")
+        self.clip_btn.clicked.connect(self._clip_selected)
+        bar.addWidget(self.clip_btn)
+        self.file_toggle = QPushButton("Links from a file…")
+        self.file_toggle.setObjectName("ghost")
+        self.file_toggle.setCheckable(True)
+        self.file_toggle.toggled.connect(self.file_row.setVisible)
+        head.addWidget(self.file_toggle)
+        bar.addStretch(1)
+        self.cancel_btn = QuietButton("Cancel")
+        self.cancel_btn.setObjectName("ghost")
+        self.cancel_btn.clicked.connect(self._cancel)
+        bar.addWidget(self.cancel_btn)
+        self.cancel_btn.hide()
+        self.start_btn = QPushButton("Start download")
+        self.start_btn.setObjectName("primary")
+        self.start_btn.clicked.connect(self._start)
+        bar.addWidget(self.start_btn)
+        body.addLayout(bar)
+        self.format_hint = QLabel()
+        self.format_hint.setObjectName("light")
+        self.format_hint.setVisible(False)
+        body.addWidget(self.format_hint)
+        layout.addWidget(hero)
 
         # --- the queue: filters, overall progress, then the cards -----------
         bar = QHBoxLayout()
-        bar.setSpacing(6)
+        bar.setSpacing(8)
         self.filter_buttons: dict[str, QPushButton] = {}
         for name in QUEUE_FILTERS:
-            chip = QPushButton(name)
+            chip = QPushButton(FILTER_NAMES[name])
             chip.setObjectName("chip")
             chip.setCheckable(True)
             chip.setChecked(name == "All")
@@ -1309,21 +1043,21 @@ class MainWindow(QMainWindow):
             self.filter_buttons[name] = chip
             bar.addWidget(chip)
         bar.addStretch(1)
-        self.play_done_btn = QPushButton("Play finished")
-        self.play_done_btn.setObjectName("small")
+        self.retry_btn = QuietButton("Try again")
+        self.retry_btn.setToolTip("Try everything that didn’t finish again")
+        self.retry_btn.clicked.connect(self._retry_failed)
+        bar.addWidget(self.retry_btn)
+        self.retry_btn.hide()
+        self.play_done_btn = QuietButton("Play saved")
         self.play_done_btn.setToolTip("Play everything that has finished downloading, in queue order")
         self.play_done_btn.clicked.connect(self._play_finished)
-        bar.addWidget(self.play_done_btn)
-        self.clip_btn = QPushButton("Only a part…")
-        self.clip_btn.setObjectName("small")
-        self.clip_btn.setToolTip("Save only part of the selected video, from one time to another")
-        self.clip_btn.clicked.connect(self._clip_selected)
-        bar.addWidget(self.clip_btn)
-        self.clear_done_btn = QPushButton("Clear finished")
-        self.clear_done_btn.setObjectName("small")
-        self.clear_done_btn.setToolTip("Take everything that finished or was skipped out of the queue")
+        top.addWidget(self.play_done_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        self.play_done_btn.hide()
+        self.clear_done_btn = QuietButton("Clear saved")
+        self.clear_done_btn.setToolTip("Take everything that is saved out of this list. The files stay")
         self.clear_done_btn.clicked.connect(self._clear_finished)
-        bar.addWidget(self.clear_done_btn)
+        top.addWidget(self.clear_done_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        self.clear_done_btn.hide()
         layout.addLayout(bar)
 
         self.batch_bar = QProgressBar()
@@ -1332,17 +1066,10 @@ class MainWindow(QMainWindow):
         self.batch_bar.setFixedHeight(6)
         layout.addWidget(self.batch_bar)
 
-        self.jobs_list = QListWidget()
-        self.jobs_list.setObjectName("cards")
-        self.jobs_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.jobs_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.jobs_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.jobs_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.jobs_list = CardList(self._job_card, self.images)
         self.jobs_list.setUniformItemSizes(True)      # lets the view skip measuring every row
-        self.jobs_list.setMouseTracking(True)
-        self.jobs_list.setSpacing(0)
-        self.card_delegate = JobCardDelegate(self)
-        self.jobs_list.setItemDelegate(self.card_delegate)
+        self.jobs_list.cards.clicked.connect(
+            lambda index, action: self.card_action(self.jobs_by_id[index.data(Qt.ItemDataRole.UserRole)], action))
         self.jobs_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.jobs_list.customContextMenuRequested.connect(self._job_menu)
         self.jobs_list.itemDoubleClicked.connect(self._card_double_clicked)
@@ -1354,31 +1081,45 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.jobs_list, 1)
         return page
 
-    def _toggle_add_panel(self, shown: bool) -> None:
-        self.add_body.setVisible(shown)
-        self.add_toggle.setArrowType(Qt.ArrowType.DownArrow if shown else Qt.ArrowType.RightArrow)
+    def _job_card(self, index: QModelIndex) -> Card | None:
+        job = self.jobs_by_id.get(index.data(Qt.ItemDataRole.UserRole))
+        if job is None:
+            return None
+        tag, tone = STATUS_TAGS.get(job.status, (job.status, ""))
+        busy = job.status == "Downloading"
+        if busy and (job.total_bytes or job.converting) and job.progress:
+            tag = f"{job.progress:.0%}"
+        buttons: tuple[tuple[str, str], ...] = ()
+        if job.status in RETRYABLE:
+            buttons = (("Retry", "Try again"),)
+        elif job.status in {"Completed", "Skipped"} and job.output_path:
+            buttons = (("Play", "Play"),) if is_playable(job.output_path) else (("Open", "Open"),)
+        about = [job.playlist_title, f"only {clip_label(job.clip)}" if job.clip else "", source_label(job.url), job_detail(job)]
+        if job.status == "Failed":
+            about = [job_detail(job)]           # the reason matters most
+        return Card(job.title or job.url, "  ·  ".join(filter(None, about)), job.thumbnail, tag=tag, tone=tone,
+                    progress=(job.progress if job.total_bytes or job.converting else 0.0) if busy else None, buttons=buttons)
 
     def _build_search_tab(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(8)
-
+        page, layout, _top, _line = self._page("Search", "Find a song or video without a link.")
         bar = QHBoxLayout()
         bar.setSpacing(8)
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Search for videos…")
+        self.search_edit.setPlaceholderText("A song, an artist, a video…")
+        self.search_edit.setAccessibleName("Search for")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.returnPressed.connect(self._run_search)
         self.search_site = QComboBox()
+        self.search_site.setAccessibleName("Where to search")
         for name, key in SEARCH_SITES:
             self.search_site.addItem(name, key)
         self.search_site.setMinimumWidth(140)
         self.search_limit = QSpinBox()
+        self.search_limit.setAccessibleName("How many results")
         self.search_limit.setRange(1, MAX_RESULTS)
         self.search_limit.setValue(int(self.settings.get("search_limit", 15)))
         self.search_limit.setSuffix(" results")
-        self.search_limit.setMinimumWidth(110)
+        self.search_limit.setMinimumWidth(120)
         self.search_btn = QPushButton("Search")
         self.search_btn.setObjectName("primary")
         self.search_btn.clicked.connect(self._run_search)
@@ -1388,53 +1129,43 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.search_btn)
         layout.addLayout(bar)
 
-        self.search_table = QTableWidget(0, len(self.SEARCH_COLS))
-        self.search_table.setHorizontalHeaderLabels(self.SEARCH_COLS)
-        self.search_table.verticalHeader().setVisible(False)
-        self.search_table.verticalHeader().setDefaultSectionSize(62)
-        self.search_table.setAlternatingRowColors(True)
-        self.search_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.search_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.search_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.search_table.setShowGrid(False)
-        self.search_table.setWordWrap(False)
-        self.search_table.setTextElideMode(Qt.TextElideMode.ElideRight)
-        self.search_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        h = self.search_table.horizontalHeader()
-        for col, mode in enumerate((QHeaderView.ResizeMode.Fixed, QHeaderView.ResizeMode.Fixed, QHeaderView.ResizeMode.Stretch,
-                                    QHeaderView.ResizeMode.Interactive, QHeaderView.ResizeMode.Fixed, QHeaderView.ResizeMode.Fixed)):
-            h.setSectionResizeMode(col, mode)
-        h.resizeSection(0, 36)
-        h.resizeSection(1, self.THUMB_SIZE.width() + 16)
-        h.resizeSection(3, 200)
-        h.resizeSection(4, 90)
-        h.resizeSection(5, 80)
-        h.setStretchLastSection(False)
-        self.search_table.cellDoubleClicked.connect(self._search_row_double_clicked)
-        self.search_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.search_table.customContextMenuRequested.connect(self._search_menu)
-        self.search_table.itemChanged.connect(lambda _item: self._update_search_selection())
-        layout.addWidget(self.search_table, 1)
+        self.search_grid = CardGrid(self._search_card, self.images, least=250, ratio=9 / 16, picks=True)
+        self.search_grid.setAccessibleName("Results")
+        self.search_grid.itemDoubleClicked.connect(lambda item: self._queue_results([self.search_results[self.search_grid.row(item)]]))
+        self.search_grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.search_grid.customContextMenuRequested.connect(self._search_menu)
+        self.search_grid.itemSelectionChanged.connect(self._update_search_selection)
+        layout.addWidget(self.search_grid, 1)
 
-        footer = QHBoxLayout()
-        self.search_status = QLabel("Enter a query to search YouTube and other supported sites.")
+        foot = QFrame()
+        foot.setObjectName("card")
+        footer = QHBoxLayout(foot)
+        footer.setContentsMargins(16, 10, 12, 10)
+        self.search_status = QLabel("Results show up here. Click the ones you like.")
         self.search_status.setObjectName("muted")
         footer.addWidget(self.search_status, 1)
-        select_all = QPushButton("Select all")
-        select_all.clicked.connect(lambda: self._set_all_search_checks(True))
-        select_none = QPushButton("Select none")
-        select_none.clicked.connect(lambda: self._set_all_search_checks(False))
+        self.pick_btn = QPushButton("Pick all")
+        self.pick_btn.clicked.connect(self._pick_all_results)
         self.stream_btn = QPushButton("Play")
-        self.stream_btn.setToolTip("Stream the ticked results (or the highlighted one) without downloading")
+        self.stream_btn.setToolTip("Play what you picked without downloading it")
         self.stream_btn.clicked.connect(self._stream_search_results)
-        self.add_selected_btn = QPushButton("Add selected to queue")
+        self.add_selected_btn = QPushButton("Download")
+        self.add_selected_btn.setToolTip("Put what you picked in Downloads")
         self.add_selected_btn.setObjectName("primary")
-        self.add_selected_btn.setEnabled(False)
-        self.add_selected_btn.clicked.connect(self._add_selected_results)
-        for btn in (select_all, select_none, self.stream_btn, self.add_selected_btn):
+        self.add_selected_btn.clicked.connect(lambda: self._queue_results(self._picked_results()))
+        for btn in (self.pick_btn, self.stream_btn, self.add_selected_btn):
+            btn.setEnabled(False)
             footer.addWidget(btn)
-        layout.addLayout(footer)
+        layout.addWidget(foot)
         return page
+
+    def _search_card(self, index: QModelIndex) -> Card | None:
+        if index.row() >= len(self.search_results):
+            return None
+        result = self.search_results[index.row()]
+        views = format_views(result.view_count)
+        return Card(result.title, "  ·  ".join(filter(None, (result.uploader, f"{views} views" if result.view_count else ""))),
+                    result.thumbnail, badge=format_duration(result.duration).strip("—- "))
 
     # -------------------------------------------------------------- search
     def _run_search(self) -> None:
@@ -1482,98 +1213,29 @@ class MainWindow(QMainWindow):
         self.logger.error("Search failed: %s", error)
 
     def _render_search_results(self) -> None:
-        table = self.search_table
-        table.blockSignals(True)
-        table.setRowCount(0)
-        table.setRowCount(len(self.search_results))
-        for row, result in enumerate(self.search_results):
-            check = QTableWidgetItem()
-            check.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-            check.setCheckState(Qt.CheckState.Unchecked)
-            table.setItem(row, 0, check)
-            thumb = QLabel()
-            thumb.setFixedSize(self.THUMB_SIZE)
-            thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            thumb.setStyleSheet("background: #21262d; border-radius: 4px;")
-            wrapper = QWidget()
-            wl = QHBoxLayout(wrapper)
-            wl.setContentsMargins(8, 4, 8, 4)
-            wl.addWidget(thumb)
-            table.setCellWidget(row, 1, wrapper)
-            self._load_thumbnail(result.thumbnail, thumb)
-            title = QTableWidgetItem(result.title)
-            title.setToolTip(f"{result.title}\n{result.url}")
-            table.setItem(row, 2, title)
-            uploader = QTableWidgetItem(result.uploader)
-            uploader.setForeground(QColor(MUTED))
-            table.setItem(row, 3, uploader)
-            duration = QTableWidgetItem(format_duration(result.duration))
-            duration.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            duration.setFont(MONO_FONT())
-            table.setItem(row, 4, duration)
-            views = QTableWidgetItem(format_views(result.view_count))
-            views.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            views.setFont(MONO_FONT())
-            table.setItem(row, 5, views)
-        table.blockSignals(False)
+        self.search_grid.clear()
+        for result in self.search_results:
+            item = QListWidgetItem(result.title)
+            item.setToolTip(f"{result.title}\n{result.url}")
+            self.search_grid.addItem(item)
         self._update_search_selection()
 
-    def _load_thumbnail(self, url: str, label: QLabel) -> None:
-        if not url:
-            return
-        cached = self._thumb_cache.get(url)
-        if cached is not None:
-            label.setPixmap(cached)
-            return
-        reply = self._net.get(QNetworkRequest(QUrl(url)))
-
-        def done() -> None:
-            try:
-                if reply.error() == QNetworkReply.NetworkError.NoError:
-                    pixmap = QPixmap()
-                    if pixmap.loadFromData(reply.readAll()):
-                        scaled = pixmap.scaled(self.THUMB_SIZE, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
-                        x = max(0, (scaled.width() - self.THUMB_SIZE.width()) // 2)
-                        y = max(0, (scaled.height() - self.THUMB_SIZE.height()) // 2)
-                        cropped = scaled.copy(x, y, self.THUMB_SIZE.width(), self.THUMB_SIZE.height())
-                        self._thumb_cache[url] = cropped
-                        try:
-                            label.setPixmap(cropped)
-                        except RuntimeError:
-                            pass
-            finally:
-                reply.deleteLater()
-
-        reply.finished.connect(done)
-
-    def _checked_results(self) -> list[SearchResult]:
-        picked = []
-        for row, result in enumerate(self.search_results):
-            item = self.search_table.item(row, 0)
-            if item and item.checkState() == Qt.CheckState.Checked:
-                picked.append(result)
-        return picked
+    def _picked_results(self) -> list[SearchResult]:
+        return [self.search_results[row] for row in sorted(self.search_grid.row(item) for item in self.search_grid.selectedItems())]
 
     def _update_search_selection(self) -> None:
-        count = len(self._checked_results())
-        self.add_selected_btn.setEnabled(count > 0)
-        self.add_selected_btn.setText(f"Add {count} to queue" if count else "Add selected to queue")
+        count, total = len(self.search_grid.selectedItems()), self.search_grid.count()
+        self.pick_btn.setEnabled(total > 0)
+        self.pick_btn.setText("Pick none" if total and count == total else "Pick all")
+        for button, text in ((self.stream_btn, "Play"), (self.add_selected_btn, "Download")):
+            button.setEnabled(count > 0)
+            button.setText(f"{text} {count}" if count else text)
 
-    def _set_all_search_checks(self, checked: bool) -> None:
-        self.search_table.blockSignals(True)
-        for row in range(self.search_table.rowCount()):
-            item = self.search_table.item(row, 0)
-            if item:
-                item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
-        self.search_table.blockSignals(False)
-        self._update_search_selection()
-
-    def _search_row_double_clicked(self, row: int, _col: int) -> None:
-        if 0 <= row < len(self.search_results):
-            self._queue_results([self.search_results[row]])
-
-    def _add_selected_results(self) -> None:
-        self._queue_results(self._checked_results())
+    def _pick_all_results(self) -> None:
+        if len(self.search_grid.selectedItems()) == self.search_grid.count():
+            self.search_grid.clearSelection()
+        else:
+            self.search_grid.selectAll()
 
     def _queue_results(self, results: list[SearchResult]) -> None:
         if not results:
@@ -1589,94 +1251,107 @@ class MainWindow(QMainWindow):
             msg += f" ({skipped} already queued)"
         self.search_status.setText(msg + ".")
         self.status_label.setText(msg + ".")
-        self._set_all_search_checks(False)
+        self.search_grid.clearSelection()
         self.tabs.setCurrentIndex(0)
 
     def _build_history_tab(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(8)
-
-        bar = QHBoxLayout()
-        self.history_count = QLabel()
-        self.history_count.setObjectName("muted")
-        bar.addWidget(self.history_count, 1)
-        hint = QLabel("Double-click to play  ·  right-click for more")
-        hint.setObjectName("muted")
-        bar.addWidget(hint)
-        refresh = QPushButton("Refresh")
-        refresh.clicked.connect(self._render_history)
-        clear = QPushButton("Clear")
-        clear.setObjectName("danger")
-        clear.clicked.connect(self._clear_history)
-        bar.addWidget(refresh)
-        bar.addWidget(clear)
-        layout.addLayout(bar)
-
-        self.history_table = QTableWidget(0, len(self.HIST_COLS))
-        self.history_table.setHorizontalHeaderLabels(self.HIST_COLS)
-        self.history_table.verticalHeader().setVisible(False)
-        self.history_table.setAlternatingRowColors(True)
-        self.history_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.history_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.history_table.setSortingEnabled(True)
-        self.history_table.setShowGrid(False)
-        self.history_table.setWordWrap(False)
-        h = self.history_table.horizontalHeader()
-        h.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        h.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        h.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        h.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        h.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        h.resizeSection(3, 260)
-        h.resizeSection(4, 320)
-        self.history_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.history_table.cellDoubleClicked.connect(self._open_history_row)
-        self.history_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.history_table.customContextMenuRequested.connect(self._history_menu)
-        layout.addWidget(self.history_table, 1)
+        page, layout, top, self.history_count = self._page("History")
+        self.clear_history_btn = QPushButton("Clear history")
+        self.clear_history_btn.clicked.connect(self._clear_history)
+        top.addWidget(self.clear_history_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        self.history_list = CardList(self._history_card, self.images)
+        self.history_list.setAccessibleName("History")
+        self.history_list.cards.clicked.connect(self._history_action)
+        self.history_list.itemDoubleClicked.connect(lambda item: self._open_history(item.data(Qt.ItemDataRole.UserRole)))
+        self.history_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.history_list.customContextMenuRequested.connect(self._history_menu)
+        layout.addWidget(self.history_list, 1)
         return page
 
-    def _build_settings_tab(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
+    @staticmethod
+    def _history_card(index: QModelIndex) -> Card | None:
+        entry = index.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(entry, dict):
+            return Card(index.data(Qt.ItemDataRole.DisplayRole) or "", header=True)
+        path, status, url = entry.get("output_path", ""), entry.get("status", ""), entry.get("url", "")
+        clock = entry.get("timestamp", "")[11:16]
+        failed = status == "Failed"
+        about = [entry.get("error", "")] if failed and entry.get("error") else [source_label(url) if url else "", Path(path).name if path else ""]
+        tag, tone = ("", "") if status in {"Completed", "Skipped"} else STATUS_TAGS.get(status, (status, ""))
+        buttons = [("play", "Play")] if is_playable(path) else []
+        if path:
+            buttons.append(("folder", "Show in folder"))
+        return Card(entry.get("title") or url, "  ·  ".join(filter(None, (clock, *about))), entry.get("thumbnail", ""),
+                    tag=tag, tone=tone, buttons=tuple(buttons))
 
-        paths = QGroupBox("Paths")
-        pg = QGridLayout(paths)
-        pg.setHorizontalSpacing(8)
+    def _history_action(self, index: QModelIndex, action: str) -> None:
+        entry = index.data(Qt.ItemDataRole.UserRole)
+        if action == "folder":
+            self._reveal(entry.get("output_path", ""))
+        else:
+            self.play([self._history_item(entry)])
+
+    @staticmethod
+    def _group(column: QVBoxLayout, title: str) -> QVBoxLayout:
+        """A card of settings under a heading."""
+        card = QFrame()
+        card.setObjectName("card")
+        inside = QVBoxLayout(card)
+        inside.setContentsMargins(20, 16, 20, 16)
+        inside.setSpacing(8)
+        name = QLabel(title)
+        name.setObjectName("heading")
+        inside.addWidget(name)
+        column.addWidget(card)
+        return inside
+
+    @staticmethod
+    def _row(group: QVBoxLayout, text: str, *widgets: QWidget) -> QLabel:
+        """One setting: its name, then what changes it."""
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        label = QLabel(text)
+        label.setBuddy(widgets[0])
+        if text:
+            row.addWidget(label, 1)
+        for widget in widgets:
+            wide = isinstance(widget, QLineEdit)
+            if not wide and not isinstance(widget, QPushButton):
+                widget.setMinimumWidth(130)
+            row.addWidget(widget, 2 if wide else 0)
+        group.addLayout(row)
+        return label
+
+    def _build_settings_tab(self) -> QWidget:
+        page, outer, _top, _line = self._page("Settings", "Make it work the way you like.")
+        columns = Columns()
+        left, right = columns.sides
+
+        look = self._group(left, "Look")
+        self.theme_box = QComboBox()
+        for name, mode in theme.THEMES:
+            self.theme_box.addItem(name, mode)
+        self.theme_box.setCurrentIndex(max(0, self.theme_box.findData(self.settings.get("theme", "light"))))
+        self.theme_box.currentIndexChanged.connect(self._theme_changed)
+        self._row(look, "Theme", self.theme_box)
+
+        paths = self._group(left, "Where things go")
         self.output_edit = QLineEdit(self.settings.get("output_folder", default_output_dir()))
         self.ffmpeg_edit = QLineEdit(self.settings.get("ffmpeg_path", ""))
-        self.ffmpeg_edit.editingFinished.connect(self._check_tools)
-        self.ffmpeg_edit.setPlaceholderText("Leave blank to use ffmpeg from PATH")
+        self.ffmpeg_edit.setPlaceholderText("Found by itself. Choose another here")
         self.ffmpeg_edit.editingFinished.connect(self._check_tools)
         out_btn = QPushButton("Browse")
         out_btn.clicked.connect(self._browse_output)
         ff_btn = QPushButton("Browse")
         ff_btn.clicked.connect(self._browse_ffmpeg)
-        pg.addWidget(QLabel("Output folder"), 0, 0)
-        pg.addWidget(self.output_edit, 0, 1)
-        pg.addWidget(out_btn, 0, 2)
-        pg.addWidget(QLabel("FFmpeg path"), 1, 0)
-        pg.addWidget(self.ffmpeg_edit, 1, 1)
-        pg.addWidget(ff_btn, 1, 2)
+        self._row(paths, "Save to", self.output_edit, out_btn)
         self.ffmpeg_get_btn = QPushButton("Download")
         self.ffmpeg_get_btn.setToolTip("Fetch a static FFmpeg build from gyan.dev into the app folder")
         self.ffmpeg_get_btn.clicked.connect(self._fetch_ffmpeg)
         self.ffmpeg_get_btn.setVisible(ffmpeg_setup.is_supported())
-        pg.addWidget(self.ffmpeg_get_btn, 1, 3)
         self.ffmpeg_status = QLabel()
         self.ffmpeg_status.setObjectName("muted")
         self.ffmpeg_status.setWordWrap(True)
-        pg.addWidget(self.ffmpeg_status, 2, 1, 1, 3)
-        pg.setColumnStretch(1, 1)
-        layout.addWidget(paths)
-
-        opts = QGroupBox("Download options")
-        form = QGridLayout(opts)
-        form.setHorizontalSpacing(12)
         self.quality_box = QComboBox()
         self.quality_box.addItems(["Best available", "2160p", "1440p", "1080p", "720p", "480p", "360p"])
         self.quality_box.setCurrentText(self.settings.get("quality", "Best available"))
@@ -1690,7 +1365,7 @@ class MainWindow(QMainWindow):
         self.workers_spin = QSpinBox()
         self.workers_spin.setRange(1, 5)
         self.workers_spin.setValue(int(self.settings.get("workers", 3)))
-        self.skip_check = QCheckBox("Skip files that already exist in the output folder")
+        self.skip_check = QCheckBox("Skip what I already have")
         self.skip_check.setChecked(bool(self.settings.get("skip_existing", True)))
         self.codec_box = QComboBox()
         for label, code, note in VIDEO_CODEC_CHOICES:
@@ -1701,22 +1376,14 @@ class MainWindow(QMainWindow):
         self.codec_box.setToolTip("H.264 is always what you get, converted if need be. "
                                   "The others are used when the site offers them")
         self.codec_box.currentIndexChanged.connect(self._codec_changed)
-        self.codec_label = QLabel("Video codec")
         self.codec_note = QLabel()
         self.codec_note.setObjectName("muted")
         self.codec_note.setWordWrap(True)
-        self.quality_label = QLabel("Quality")
-        form.addWidget(self.quality_label, 0, 0)
-        form.addWidget(self.quality_box, 0, 1)
-        form.addWidget(self.bitrate_box, 0, 1)
-        form.addWidget(QLabel("Mode"), 0, 2)
-        form.addWidget(self.mode_box, 0, 3)
-        form.addWidget(QLabel("Workers"), 0, 4)
-        form.addWidget(self.workers_spin, 0, 5)
-        form.addWidget(self.codec_label, 1, 0)
-        form.addWidget(self.codec_box, 1, 1)
-        form.addWidget(self.codec_note, 1, 2, 1, 4)
-        form.addWidget(self.skip_check, 2, 0, 1, 6)
+        paths.addWidget(self.skip_check)
+        media = self._group(right, "Video and music")
+        self.quality_label = self._row(media, "Video quality", self.quality_box, self.bitrate_box)
+        self.codec_label = self._row(media, "Video type", self.codec_box)
+        media.addWidget(self.codec_note)
         self._codec_changed()
 
         self.pause_spin = QDoubleSpinBox()
@@ -1735,50 +1402,38 @@ class MainWindow(QMainWindow):
         self.throttle_retry_spin.setToolTip("How many further goes a download gets when the site "
                                             "turns it away rather than the video being unavailable")
         self.throttle_retry_spin.valueChanged.connect(self._pacing_changed)
-        form.addWidget(QLabel("Pause between requests"), 3, 0)
-        form.addWidget(self.pause_spin, 3, 1)
-        form.addWidget(QLabel("Retry if throttled"), 3, 2)
-        form.addWidget(self.throttle_retry_spin, 3, 3)
+        speed = self._group(right, "Speed")
+        self._row(speed, "Downloads at once", self.workers_spin, self.mode_box)
+        self._row(speed, "Pause between requests", self.pause_spin)
+        self._row(speed, "Tries when a site is busy", self.throttle_retry_spin)
         self.pacing_hint = QLabel()
         self.pacing_hint.setObjectName("muted")
         self.pacing_hint.setWordWrap(True)
-        form.addWidget(self.pacing_hint, 4, 0, 1, 6)
-        form.setColumnStretch(1, 1)
-        form.setColumnStretch(3, 1)
-        layout.addWidget(opts)
+        speed.addWidget(self.pacing_hint)
 
-        lists = QGroupBox("Playlists and channels")
-        lg = QGridLayout(lists)
-        lg.setHorizontalSpacing(12)
-        self.playlist_check = QCheckBox("Download every video behind a playlist, channel or album link")
+        lists = self._group(right, "Playlists and channels")
+        self.playlist_check = QCheckBox("Get every video in a playlist")
         self.playlist_check.setChecked(bool(self.settings.get("playlists", True)))
         self.playlist_check.toggled.connect(self._playlists_changed)
-        self.playlist_folder_check = QCheckBox("Save each playlist in its own subfolder")
+        self.playlist_folder_check = QCheckBox("Give each playlist its own folder")
         self.playlist_folder_check.setChecked(bool(self.settings.get("playlist_folders", True)))
         self.playlist_folder_check.toggled.connect(self._playlists_changed)
         self.playlist_limit_spin = QSpinBox()
         self.playlist_limit_spin.setRange(0, 5000)
         self.playlist_limit_spin.setValue(int(self.settings.get("playlist_limit", 0)))
         self.playlist_limit_spin.setSpecialValueText("All")
-        self.playlist_limit_spin.setFixedWidth(96)
         self.playlist_limit_spin.setToolTip("A cap on how many videos one playlist contributes; 0 takes all of them")
         self.playlist_limit_spin.valueChanged.connect(self._playlist_limit_changed)
-        self.playlist_limit_label = QLabel("Videos per playlist")
-        lg.addWidget(self.playlist_check, 0, 0, 1, 2)
-        lg.addWidget(self.playlist_limit_label, 0, 2)
-        lg.addWidget(self.playlist_limit_spin, 0, 3)
-        lg.addWidget(self.playlist_folder_check, 1, 0, 1, 4)
+        lists.addWidget(self.playlist_check)
+        lists.addWidget(self.playlist_folder_check)
+        self.playlist_limit_label = self._row(lists, "Videos per playlist", self.playlist_limit_spin)
         self.playlist_hint = QLabel()
         self.playlist_hint.setObjectName("muted")
         self.playlist_hint.setWordWrap(True)
-        lg.addWidget(self.playlist_hint, 2, 0, 1, 4)
-        lg.setColumnStretch(1, 1)
-        layout.addWidget(lists)
+        lists.addWidget(self.playlist_hint)
 
-        spot = QGroupBox("Spotify")
-        sp = QGridLayout(spot)
-        sp.setHorizontalSpacing(12)
-        self.spotify_check = QCheckBox("Queue Spotify links as the matching tracks")
+        spot = self._group(right, "Spotify")
+        self.spotify_check = QCheckBox("Find the songs behind Spotify links")
         self.spotify_check.setChecked(bool(self.settings.get("spotify", True)))
         self.spotify_check.toggled.connect(self._spotify_changed)
         self.spotify_source = QComboBox()
@@ -1789,34 +1444,24 @@ class MainWindow(QMainWindow):
         self.spotify_source.setCurrentIndex(index if index >= 0 else 0)
         self.spotify_source.setMinimumWidth(140)
         self.spotify_source.currentTextChanged.connect(self._spotify_changed)
-        self.spotify_source_label = QLabel("Find tracks on")
         self.spotify_hint = QLabel()
         self.spotify_hint.setObjectName("muted")
         self.spotify_hint.setWordWrap(True)
-        sp.addWidget(self.spotify_check, 0, 0, 1, 2)
-        sp.addWidget(self.spotify_source_label, 0, 2)
-        sp.addWidget(self.spotify_source, 0, 3)
-        sp.addWidget(self.spotify_hint, 1, 0, 1, 4)
+        spot.addWidget(self.spotify_check)
+        self.spotify_source_label = self._row(spot, "Look for them on", self.spotify_source)
+        spot.addWidget(self.spotify_hint)
 
-        sp.setColumnStretch(1, 1)
-        layout.addWidget(spot)
-
-        privacy = QGroupBox("Privacy")
-        pv = QVBoxLayout(privacy)
-        pv.setSpacing(6)
-        self.incognito_check = QCheckBox("Incognito — do not record downloads in History")
+        privacy = self._group(left, "Privacy")
+        self.incognito_check = QCheckBox("Incognito: keep new downloads out of History")
         self.incognito_check.setChecked(bool(self.settings.get("incognito", False)))
         self.incognito_check.toggled.connect(self._incognito_changed)
         self.incognito_hint = QLabel()
         self.incognito_hint.setObjectName("muted")
         self.incognito_hint.setWordWrap(True)
-        pv.addWidget(self.incognito_check)
-        pv.addWidget(self.incognito_hint)
-        layout.addWidget(privacy)
+        privacy.addWidget(self.incognito_check)
+        privacy.addWidget(self.incognito_hint)
 
-        subs = QGroupBox("Subtitles")
-        sg = QGridLayout(subs)
-        sg.setHorizontalSpacing(12)
+        subs = self._group(left, "Subtitles")
         self.subs_box = QComboBox()
         for label, _mode in SUBTITLE_CHOICES:
             self.subs_box.addItem(label)
@@ -1826,22 +1471,20 @@ class MainWindow(QMainWindow):
         self.subs_lang_edit = QLineEdit(self.settings.get("subtitle_langs", DEFAULT_SUBTITLE_LANGS))
         self.subs_lang_edit.setPlaceholderText("en, es  —  or all for every language offered")
         self.subs_lang_edit.textChanged.connect(self._subtitles_changed)
-        self.subs_auto_check = QCheckBox("Accept auto-generated captions when there is no human-made track")
+        self.subs_auto_check = QCheckBox("Use automatic captions when there are no others")
         self.subs_auto_check.setChecked(bool(self.settings.get("subtitle_auto", True)))
         self.subs_hint = QLabel()
         self.subs_hint.setObjectName("muted")
         self.subs_hint.setWordWrap(True)
-        sg.addWidget(QLabel("Subtitles"), 0, 0)
-        sg.addWidget(self.subs_box, 0, 1)
-        self.subs_lang_label = QLabel("Languages")
-        sg.addWidget(self.subs_lang_label, 0, 2)
-        sg.addWidget(self.subs_lang_edit, 0, 3)
-        sg.addWidget(self.subs_auto_check, 1, 0, 1, 4)
-        sg.addWidget(self.subs_hint, 2, 0, 1, 4)
-        sg.setColumnStretch(3, 1)
-        layout.addWidget(subs)
+        self._row(subs, "Subtitles", self.subs_box)
+        self.subs_lang_label = self._row(subs, "Languages", self.subs_lang_edit)
+        subs.addWidget(self.subs_auto_check)
+        subs.addWidget(self.subs_hint)
 
-        layout.addWidget(self._build_updates_group())
+        tools = self._group(left, "FFmpeg")
+        tools.addWidget(self.ffmpeg_status)
+        self._row(tools, "", self.ffmpeg_edit, ff_btn, self.ffmpeg_get_btn)
+        self._build_updates_group(self._group(left, "Updates"))
 
         note = QLabel("Video quality is a maximum height; lower-resolution sources are never upscaled. "
                       "Audio formats download the best available audio stream and convert it with FFmpeg "
@@ -1851,8 +1494,10 @@ class MainWindow(QMainWindow):
                       "Settings are saved when a download starts and on exit.")
         note.setObjectName("muted")
         note.setWordWrap(True)
-        layout.addWidget(note)
-        layout.addStretch(1)
+        right.addWidget(note)
+        for side in columns.sides:
+            side.addStretch(1)
+        outer.addWidget(self._scrollable(columns), 1)
         self._mode_changed()
         self._incognito_changed()
         self._pacing_changed()
@@ -1860,37 +1505,34 @@ class MainWindow(QMainWindow):
         self._playlists_changed()
         return page
 
-    def _build_updates_group(self) -> QGroupBox:
-        box = QGroupBox("Updates")
-        grid = QGridLayout(box)
-        grid.setHorizontalSpacing(12)
+    def _build_updates_group(self, group: QVBoxLayout) -> None:
         self.versions_label = QLabel()
+        self.versions_label.setObjectName("muted")
         self.versions_label.setWordWrap(True)
         self.versions_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        grid.addWidget(self.versions_label, 0, 0, 1, 2)
-
-        self.ytdlp_auto_check = QCheckBox("Keep yt-dlp up to date (checks PyPI once a day, and again "
-                                          "soon after a download fails)")
+        group.addWidget(self.versions_label)
+        self.app_update_check = QCheckBox("Tell me about new versions")
+        self.app_update_check.setToolTip("Looks on GitHub when the app starts and twice a day")
+        self.app_update_check.setChecked(bool(self.settings.get("check_app_updates", True)))
+        self.ytdlp_auto_check = QCheckBox("Keep yt-dlp up to date")
+        self.ytdlp_auto_check.setToolTip("Checks PyPI once a day, and again soon after a download fails")
         self.ytdlp_auto_check.setChecked(bool(self.settings.get("auto_update_ytdlp", True)))
+        self.app_update_btn = QPushButton("Check for updates")
+        self.app_update_btn.clicked.connect(lambda: self._check_app_update(manual=True))
         self.ytdlp_update_btn = QPushButton("Update yt-dlp now")
         self.ytdlp_update_btn.clicked.connect(lambda: self._start_ytdlp_update(force=True, manual=True))
-        grid.addWidget(self.ytdlp_auto_check, 1, 0)
-        grid.addWidget(self.ytdlp_update_btn, 1, 1)
-
-        self.app_update_check = QCheckBox("Check GitHub for new versions of this app at startup")
-        self.app_update_check.setChecked(bool(self.settings.get("check_app_updates", True)))
-        self.app_update_btn = QPushButton("Check for app updates")
-        self.app_update_btn.clicked.connect(lambda: self._check_app_update(manual=True))
-        grid.addWidget(self.app_update_check, 2, 0)
-        grid.addWidget(self.app_update_btn, 2, 1)
-
+        group.addWidget(self.app_update_check)
+        group.addWidget(self.ytdlp_auto_check)
+        row = QHBoxLayout()
+        row.addWidget(self.app_update_btn)
+        row.addWidget(self.ytdlp_update_btn)
+        row.addStretch(1)
+        group.addLayout(row)
         self.updates_status = QLabel()
         self.updates_status.setObjectName("muted")
         self.updates_status.setWordWrap(True)
-        grid.addWidget(self.updates_status, 3, 0, 1, 2)
-        grid.setColumnStretch(0, 1)
+        group.addWidget(self.updates_status)
         self._show_versions()
-        return box
 
     def _show_versions(self) -> None:
         if not hasattr(self, "versions_label"):
@@ -1955,7 +1597,7 @@ class MainWindow(QMainWindow):
         self.updates_status.setText(message)
         self.tool_label.setText(message)
         self.tool_label.setToolTip("")
-        self.tool_label.setStyleSheet(f"color: {STATUS_COLORS['Completed']}")
+        theme.tone(self.tool_label, "ok")
         self.tool_label.setVisible(True)
 
     def _ytdlp_update_failed(self, error: str, manual: bool) -> None:
@@ -2104,7 +1746,6 @@ class MainWindow(QMainWindow):
         area.setWidget(page)
         area.setWidgetResizable(True)
         area.setFrameShape(QFrame.Shape.NoFrame)
-        area.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         area.viewport().setAutoFillBackground(False)
         page.setAutoFillBackground(False)
         return area
@@ -2130,10 +1771,6 @@ class MainWindow(QMainWindow):
         self.tray.messageClicked.connect(self._tray_message_clicked)
 
     # ---------------------------------------------------------------- links
-    def _toggle_file_source(self, checked: bool) -> None:
-        self.file_row.setVisible(checked)
-        self.file_toggle.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)
-
     def _show_file_source(self) -> None:
         if not self.file_toggle.isChecked():
             self.file_toggle.setChecked(True)
@@ -2264,9 +1901,9 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _count_text(videos: int, expanded: int) -> str:
-        text = f"Videos found: {videos}"
+        text = f"{videos} video{'s' if videos != 1 else ''}" if videos else ""
         if expanded:
-            text += f"   ({expanded} link{'s' if expanded != 1 else ''} expanded)"
+            text += f" from {expanded} playlist{'s' if expanded != 1 else ''}"
         return text
 
     # --------------------------------------------------------------- queue
@@ -2291,7 +1928,6 @@ class MainWindow(QMainWindow):
                 continue
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, job.job_id)
-            item.setSizeHint(QSize(0, JobCardDelegate.HEIGHT))
             self._card_rows[job.job_id] = self.jobs_list.count()
             self.jobs_list.addItem(item)
         self.jobs_list.setUpdatesEnabled(True)
@@ -2326,14 +1962,14 @@ class MainWindow(QMainWindow):
         failed, skipped = tally["Failed"], tally["Skipped"]
         total = len(self.jobs)
         done = completed + skipped + failed
-        self.summary_label.setText(
-            f"{completed} / {total} completed   •   {downloading} downloading   •   {queued} queued   •   {skipped} skipped   •   {failed} failed"
-            if total else "Nothing queued"
-        )
+        look = failed + tally["Cancelled"]
+        parts = [f"{completed + skipped} saved" if completed + skipped else "", f"{downloading} on the way" if downloading else "",
+                 f"{queued} in line" if queued else "", f"{look} need{'s' if look == 1 else ''} a look" if look else ""]
+        self.summary_label.setText(", ".join(filter(None, parts)) or "Paste a link to begin.")
         counts = {"All": total, "Active": downloading + queued,
-                  "Done": completed + skipped, "Failed": failed}
+                  "Done": completed + skipped, "Failed": look}
         for name, chip in self.filter_buttons.items():
-            chip.setText(f"{name}  {counts[name]}" if counts[name] else name)
+            chip.setText(f"{FILTER_NAMES[name]}  {counts[name]}" if counts[name] else FILTER_NAMES[name])
             chip.setChecked(name == self.queue_filter)
         self.batch_bar.setVisible(bool(total))
         self.batch_bar.setValue(int(done / total * 1000) if total else 0)
@@ -2341,10 +1977,11 @@ class MainWindow(QMainWindow):
         if not total:
             self.empty_label.setText(EMPTY_QUEUE)
         elif not self.jobs_list.count():
-            self.empty_label.setText(f"Nothing here under “{self.queue_filter}”.")
+            self.empty_label.setText(f"Nothing under “{FILTER_NAMES[self.queue_filter]}” right now.")
+        self.play_done_btn.setEnabled(bool(counts["Done"]))
         self.clear_done_btn.setEnabled(bool(counts["Done"]) and not self.manager.active)
         self.retry_btn.setEnabled(bool(tally.keys() & RETRYABLE))
-        self.retry_btn.setText(f"Retry {failed} failed" if failed > 1 else "Retry failed")
+        self.retry_btn.setText(f"Try {look} again" if look > 1 else "Try again")
         # Start is only dead when there is genuinely nothing waiting.
         self.start_btn.setEnabled(bool(queued) or not self.manager.active)
 
@@ -2456,7 +2093,7 @@ class MainWindow(QMainWindow):
         retryable = [j for j in selected if j.status in RETRYABLE]
         if retryable and not self.manager.active:
             menu.addSeparator()
-            menu.addAction(f"Retry {len(retryable)} selected" if len(retryable) > 1 else "Retry",
+            menu.addAction(f"Try {len(retryable)} again" if len(retryable) > 1 else "Try again",
                            lambda: self._retry_jobs(retryable))
         if not self.manager.active:
             menu.addSeparator()
@@ -2507,7 +2144,9 @@ class MainWindow(QMainWindow):
 
     def _show_news_count(self) -> None:
         count = self.following.news_count
-        self.tabs.setTabText(self.tabs.indexOf(self.following), f"Following ({count})" if count else "Following")
+        self.news_badge.setText(str(count))
+        self.news_badge.setVisible(bool(count))
+        self.nav["Following"].setAccessibleName(f"Following, {count} new" if count else "Following")
 
     def _download_uploads(self, uploads: list, automatic: bool) -> None:
         """Queue and start (channel, upload) pairs, leaving the rest of the queue as it is."""
@@ -2554,6 +2193,7 @@ class MainWindow(QMainWindow):
             self._player.equalizer_changed.connect(self._player_equalizer_changed)
             self._player.file_replaced.connect(self._file_replaced)
             self._player.download_requested.connect(self._download_from_player)
+            self._player.changed.connect(self._show_playing)
         return self._player
 
     def _download_from_player(self, url: str, title: str) -> None:
@@ -2659,27 +2299,21 @@ class MainWindow(QMainWindow):
             return
         self.play(items, replace=True)
 
-    def _history_entry(self, row: int) -> dict[str, Any]:
-        item = self.history_table.item(row, 0)
-        entry = item.data(Qt.ItemDataRole.UserRole + 1) if item else None
-        return entry if isinstance(entry, dict) else {}
-
     def _history_item(self, entry: dict[str, Any]) -> PlayItem | None:
         title, url, thumb = entry.get("title", ""), entry.get("url", ""), entry.get("thumbnail", "")
         return (self._file_item(entry.get("output_path", ""), title, url, thumb)
                 or self._stream_item(url, title, thumb))
 
     def _history_menu(self, point: Any) -> None:
-        index = self.history_table.indexAt(point)
-        if not index.isValid():
+        entry = self.history_list.indexAt(point).data(Qt.ItemDataRole.UserRole)
+        if not isinstance(entry, dict):
             return
-        rows = sorted({i.row() for i in self.history_table.selectionModel().selectedRows()})
-        if index.row() not in rows:
-            rows = [index.row()]
-        entries = [self._history_entry(row) for row in rows]
-        entry = self._history_entry(index.row())
+        chosen = sorted(self.history_list.selectedItems(), key=self.history_list.row)
+        entries = [item.data(Qt.ItemDataRole.UserRole) for item in chosen]
+        if entry not in entries:
+            entries = [entry]
         menu = QMenu(self)
-        self._add_play_actions(menu, [self._history_item(e) for e in entries if e])
+        self._add_play_actions(menu, [self._history_item(e) for e in entries])
         path = entry.get("output_path", "")
         if path and Path(path).parent.exists():
             menu.addAction("Open containing folder",
@@ -2690,15 +2324,7 @@ class MainWindow(QMainWindow):
         if url:
             menu.addAction("Copy link", lambda: QApplication.clipboard().setText(url))
         if not menu.isEmpty():
-            menu.exec(self.history_table.viewport().mapToGlobal(point))
-
-    def _search_targets(self) -> list[SearchResult]:
-        """The ticked results, or else the highlighted rows."""
-        picked = self._checked_results()
-        if picked:
-            return picked
-        rows = sorted({i.row() for i in self.search_table.selectionModel().selectedRows()})
-        return [self.search_results[row] for row in rows if 0 <= row < len(self.search_results)]
+            menu.exec(self.history_list.viewport().mapToGlobal(point))
 
     def _search_item(self, result: SearchResult) -> PlayItem | None:
         item = self._stream_item(result.url, result.title, result.thumbnail)
@@ -2707,73 +2333,22 @@ class MainWindow(QMainWindow):
         return item
 
     def _stream_search_results(self) -> None:
-        results = self._search_targets()
-        if not results:
-            self.search_status.setText("Tick or highlight a result to play it.")
-            return
-        self.play([self._search_item(result) for result in results])
+        self.play([self._search_item(result) for result in self._picked_results()])
 
     def _search_menu(self, point: Any) -> None:
-        index = self.search_table.indexAt(point)
-        if not index.isValid() or index.row() >= len(self.search_results):
+        index = self.search_grid.indexAt(point)
+        if not index.isValid():
             return
-        rows = sorted({i.row() for i in self.search_table.selectionModel().selectedRows()})
-        if index.row() not in rows:
-            rows = [index.row()]
-        results = [self.search_results[row] for row in rows if row < len(self.search_results)]
+        here, results = self.search_results[index.row()], self._picked_results()
+        if here not in results:
+            results = [here]
         menu = QMenu(self)
         self._add_play_actions(menu, [self._search_item(result) for result in results])
         count = f" {len(results)}" if len(results) > 1 else ""
         menu.addAction(f"Download{count}", lambda: self._queue_results(results))
         if results[0].url.startswith("http"):
             menu.addAction("Open the source page", lambda: QDesktopServices.openUrl(QUrl(results[0].url)))
-        menu.exec(self.search_table.viewport().mapToGlobal(point))
-
-    # ----------------------------------------------------------- thumbnails
-    def thumbnail_for(self, job: DownloadJob) -> QPixmap | None:
-        return self._thumb_cache.get(job.thumbnail) if job.thumbnail else None
-
-    def want_thumbnail_soon(self, url: str) -> None:
-        """Note that a drawn card wants this artwork; fetch after the repaint."""
-        if not url or url in self._thumb_cache or url in self._thumb_pending:
-            return
-        self._thumb_wanted.add(url)
-        self._thumb_fetch_timer.start()
-
-    def _fetch_wanted_thumbnails(self) -> None:
-        wanted, self._thumb_wanted = self._thumb_wanted, set()
-        for url in wanted:
-            self._want_thumbnail(url)
-
-    def _want_thumbnail(self, url: str) -> None:
-        """Fetch artwork once, then repaint whatever is on screen."""
-        if not url or url in self._thumb_cache or url in self._thumb_pending:
-            return
-        self._thumb_pending.add(url)
-        reply = self._net.get(QNetworkRequest(QUrl(url)))
-
-        def done() -> None:
-            try:
-                self._thumb_pending.discard(url)
-                if reply.error() != QNetworkReply.NetworkError.NoError:
-                    return
-                pixmap = QPixmap()
-                if not pixmap.loadFromData(reply.readAll()):
-                    return
-                self._thumb_cache[url] = self._crop(pixmap, JobCardDelegate.ART)
-                self._thumb_timer.start()
-            finally:
-                reply.deleteLater()
-
-        reply.finished.connect(done)
-
-    @staticmethod
-    def _crop(pixmap: QPixmap, size: QSize) -> QPixmap:
-        scaled = pixmap.scaled(size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                               Qt.TransformationMode.SmoothTransformation)
-        x = max(0, (scaled.width() - size.width()) // 2)
-        y = max(0, (scaled.height() - size.height()) // 2)
-        return scaled.copy(x, y, size.width(), size.height())
+        menu.exec(self.search_grid.viewport().mapToGlobal(point))
 
     # ------------------------------------------------------------- actions
     def _audio_format(self) -> str:
@@ -2813,7 +2388,7 @@ class MainWindow(QMainWindow):
         self.codec_note.setText(note)
         # Only H.264 is sure to play in the built-in player; say so for the rest.
         warn = self._video_codec() != "h264"
-        self.codec_note.setStyleSheet(f"color: {STATUS_COLORS['Cancelled'] if warn else MUTED}")
+        theme.tone(self.codec_note, "warn" if warn else "")
 
     def _format_changed(self, _: str = "") -> None:
         codec = self._audio_format()
@@ -2824,16 +2399,14 @@ class MainWindow(QMainWindow):
         self.quality_box.setVisible(not audio)
         self.bitrate_box.setVisible(audio)
         self.bitrate_box.setEnabled(codec not in LOSSLESS_AUDIO)
-        self.quality_label.setText("Bitrate" if audio else "Quality")
+        self.quality_label.setText("Music quality" if audio else "Video quality")
         self.format_hint.setVisible(audio)
         if audio:
             ext = AUDIO_FORMATS[codec]
             if find_ffmpeg(self.ffmpeg_edit.text().strip()):
                 self.format_hint.setText(f"Saving as .{ext}")
-                self.format_hint.setStyleSheet(f"color: {MUTED}")
             else:
                 self.format_hint.setText(f".{ext} needs FFmpeg — not found")
-                self.format_hint.setStyleSheet(f"color: {STATUS_COLORS['Cancelled']}")
         self._subtitles_changed()
 
     def _subtitles_changed(self, _: str = "") -> None:
@@ -2845,7 +2418,7 @@ class MainWindow(QMainWindow):
             widget.setEnabled(active)
         if audio:
             self.subs_hint.setText("Subtitles do not apply to audio-only downloads.")
-            self.subs_hint.setStyleSheet(f"color: {MUTED}")
+            theme.tone(self.subs_hint)
             return
         if not mode:
             self.subs_hint.setText("")
@@ -2853,7 +2426,7 @@ class MainWindow(QMainWindow):
         has_ffmpeg = bool(find_ffmpeg(self.ffmpeg_edit.text().strip()))
         if mode in EMBED_SUBTITLE_MODES and not has_ffmpeg:
             self.subs_hint.setText("Embedding subtitles needs FFmpeg — not found.")
-            self.subs_hint.setStyleSheet(f"color: {STATUS_COLORS['Cancelled']}")
+            theme.tone(self.subs_hint, "warn")
             return
         langs = subtitle_languages(self.subs_lang_edit.text().strip() or DEFAULT_SUBTITLE_LANGS)
         wanted = "every language offered" if "all" in langs else ", ".join(langs)
@@ -2865,7 +2438,7 @@ class MainWindow(QMainWindow):
         else:
             text = f"Captions ({wanted}) are embedded in the MP4 and kept as .srt files."
         self.subs_hint.setText(text)
-        self.subs_hint.setStyleSheet(f"color: {MUTED}")
+        theme.tone(self.subs_hint)
 
     def _require_ffmpeg(self) -> bool:
         """True when the batch may proceed; offers the download when it may not."""
@@ -3154,7 +2727,7 @@ class MainWindow(QMainWindow):
             failed = sum(j.status in RETRYABLE for j in self.jobs)
             completed = sum(j.status == "Completed" for j in self.jobs)
             self.status_label.setText(
-                f"Download complete — {failed} failed, use Retry to try again" if failed else "Download complete"
+                f"Finished. {failed} didn’t make it: press Try again." if failed else "All saved."
             )
             for job in self.jobs:
                 self._sync_row(job)
@@ -3173,7 +2746,7 @@ class MainWindow(QMainWindow):
             job.title = event["title"]
             if event.get("thumbnail") and not job.thumbnail:
                 job.thumbnail = event["thumbnail"]
-                self._want_thumbnail(job.thumbnail)
+                self.images.get(job.thumbnail)
         elif kind == "media_count":
             job.media_count = int(event.get("count") or 0)
         elif kind == "progress":
@@ -3200,7 +2773,7 @@ class MainWindow(QMainWindow):
                 f"yt-dlp failed to load — {YT_DLP_IMPORT_ERROR}" if YT_DLP_IMPORT_ERROR
                 else "yt-dlp is missing — downloads cannot run")
             self.tool_label.setToolTip(YT_DLP_IMPORT_ERROR)
-            self.tool_label.setStyleSheet(f"color: {STATUS_COLORS['Failed']}")
+            theme.tone(self.tool_label, "bad")
             self.logger.error("yt-dlp import failed: %s", YT_DLP_IMPORT_ERROR)
         self.tool_label.setVisible(broken)
         self._update_ffmpeg_status()
@@ -3218,13 +2791,13 @@ class MainWindow(QMainWindow):
                 else f"Using {ffmpeg}"
             self.ffmpeg_status.setText(f"{where}  —  {ffmpeg}" if "bundled" in where else where)
             self.ffmpeg_status.setToolTip(ffmpeg)
-            self.ffmpeg_status.setStyleSheet(f"color: {STATUS_COLORS['Completed']}")
+            theme.tone(self.ffmpeg_status, "ok")
         else:
             self.ffmpeg_status.setText(
                 "Not found — audio conversion is unavailable and separate video/audio streams may not merge."
             )
             self.ffmpeg_status.setToolTip("")
-            self.ffmpeg_status.setStyleSheet(f"color: {STATUS_COLORS['Cancelled']}")
+            theme.tone(self.ffmpeg_status, "warn")
         if hasattr(self, "ffmpeg_get_btn"):
             self.ffmpeg_get_btn.setText("Download" if not ffmpeg else "Re-download")
             self.ffmpeg_get_btn.setToolTip(
@@ -3349,6 +2922,7 @@ class MainWindow(QMainWindow):
             "player_volume": self._player_volume,
             "player_equalizer": self._player_equalizer,
             "tv_list": self.tv.path,
+            "theme": self.settings.get("theme", "light"),
             "auto_update_ytdlp": self.ytdlp_auto_check.isChecked(),
             "check_app_updates": self.app_update_check.isChecked(),
             "last_app_update_check": self.settings.get("last_app_update_check", 0),
@@ -3447,54 +3021,40 @@ class MainWindow(QMainWindow):
         self._history_dirty = False
 
     def _render_history(self) -> None:
-        table = self.history_table
-        table.setSortingEnabled(False)
-        table.setRowCount(0)
-        table.setRowCount(len(self.history))
-        for row, entry in enumerate(reversed(self.history)):
-            status = entry.get("status", "")
-            cells = [
-                entry.get("timestamp", "").replace("T", "  "),
-                entry.get("title") or entry.get("url", ""),
-                status,
-                entry.get("url", ""),
-                entry.get("output_path") or entry.get("error") or "",
-            ]
-            for col, text in enumerate(cells):
-                item = QTableWidgetItem(text)
-                item.setToolTip(text)
-                if col == 2:
-                    item.setForeground(QColor(STATUS_COLORS.get(status, TEXT)))
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if col == 4 and not entry.get("output_path") and entry.get("error"):
-                    item.setForeground(QColor(STATUS_COLORS["Failed"]))
-                if col == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, entry.get("output_path", ""))
-                    # Rows can be re-sorted, so each carries the entry it shows.
-                    item.setData(Qt.ItemDataRole.UserRole + 1, entry)
-                table.setItem(row, col, item)
-        table.setSortingEnabled(True)
-        n = len(self.history)
-        counted = f"{n} entr{'y' if n == 1 else 'ies'}"
-        self.history_count.setText(
-            f"{counted}  —  incognito is on, so new downloads are not being added"
-            if self.incognito else counted)
-        self.history_count.setStyleSheet(
-            f"color: {STATUS_COLORS['Cancelled']}" if self.incognito else f"color: {MUTED}")
+        self.history_list.clear()
+        today, day_shown = datetime.date.today(), ""
+        for entry in reversed(self.history):
+            day = entry.get("timestamp", "")[:10]
+            if day != day_shown:
+                day_shown = day
+                try:
+                    date = datetime.date.fromisoformat(day)
+                    name = {0: "Today", 1: "Yesterday"}.get((today - date).days, f"{date.day} {date:%B %Y}")
+                except ValueError:
+                    name = "Earlier"
+                header = QListWidgetItem(name)
+                header.setFlags(Qt.ItemFlag.NoItemFlags)
+                header.setSizeHint(QSize(0, RowDelegate.HEADER))
+                self.history_list.addItem(header)
+            item = QListWidgetItem(entry.get("title") or entry.get("url", ""))
+            item.setData(Qt.ItemDataRole.UserRole, entry)
+            item.setToolTip("\n".join(filter(None, (entry.get("url"), entry.get("output_path") or entry.get("error")))))
+            self.history_list.addItem(item)
+        count = len(self.history)
+        text = f"{count} download{'s' if count != 1 else ''}, ready to play again." if count else "What you save shows up here."
+        self.history_count.setText(f"{text} Incognito is on, so new ones are left out." if self.incognito else text)
+        theme.tone(self.history_count, "warn" if self.incognito else "")
+        self.clear_history_btn.setEnabled(bool(count))
 
-    def _open_history_row(self, row: int, _col: int) -> None:
-        item = self.history_table.item(row, 0)
-        path = item.data(Qt.ItemDataRole.UserRole) if item else ""
-        entry = self._history_entry(row)
+    def _open_history(self, entry: Any) -> None:
+        if not isinstance(entry, dict):
+            return
+        path = entry.get("output_path", "")
         playable = self._file_item(path, entry.get("title", ""), entry.get("url", ""), entry.get("thumbnail", ""))
         if playable is not None:
             self.play([playable])
-            return
-        if not path:
-            return
-        folder = Path(path).parent
-        if folder.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+        elif path and Path(path).parent.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
 
     def _clear_history(self) -> None:
         if not self.history:
@@ -3633,35 +3193,6 @@ def configure_tls() -> None:
         QSslSocket.setActiveBackend("schannel")
 
 
-def apply_theme(app: QApplication) -> None:
-    app.setStyle("Fusion")
-    base = QFont()
-    base.setFamilies(["Segoe UI Variable Text", "Segoe UI", "Inter", "Noto Sans", "sans-serif"])
-    base.setPointSize(10)
-    base.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
-    app.setFont(base)
-
-    palette = QPalette()
-    palette.setColor(QPalette.ColorRole.Window, QColor("#0d1117"))
-    palette.setColor(QPalette.ColorRole.WindowText, QColor(TEXT))
-    palette.setColor(QPalette.ColorRole.Base, QColor("#0d1117"))
-    palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#11161d"))
-    palette.setColor(QPalette.ColorRole.Text, QColor("#e6edf3"))
-    palette.setColor(QPalette.ColorRole.Button, QColor("#21262d"))
-    palette.setColor(QPalette.ColorRole.ButtonText, QColor("#e6edf3"))
-    palette.setColor(QPalette.ColorRole.Highlight, QColor("#1f6feb"))
-    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
-    palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#161b22"))
-    palette.setColor(QPalette.ColorRole.ToolTipText, QColor("#e6edf3"))
-    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#545d68"))
-    palette.setColor(QPalette.ColorRole.Link, QColor("#58a6ff"))
-    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor("#545d68"))
-    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, QColor("#545d68"))
-    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#545d68"))
-    app.setPalette(palette)
-    app.setStyleSheet(STYLE.replace("@ui", UI_ASSETS.as_posix()))
-
-
 def instance_name() -> str:
     """The same for every copy that would share this one's settings and history files."""
     return "vbd-" + hashlib.sha1(f"{Path.home()}|{APP_DIR}".lower().encode("utf-8")).hexdigest()[:16]
@@ -3696,7 +3227,6 @@ def main() -> None:
     server.listen(instance_name())
     app._collector = GuiThreadCollector(app)   # before any download thread starts
     configure_tls()
-    apply_theme(app)
     window = MainWindow()
     window.show()
     # Media files handed to the exe ("Open with", or dropped on its icon) go

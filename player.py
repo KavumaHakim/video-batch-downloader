@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, QTemporaryDir, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QBrush, QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QImage, QKeySequence,
+    QBrush, QDesktopServices, QFont, QFontMetrics, QImage, QKeySequence,
     QPainter, QPainterPath, QPen, QPixmap, QShortcut,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaFormat, QMediaMetaData, QMediaPlayer
@@ -34,6 +34,7 @@ from karaoke import LONGEST_MS, KaraokeMaker, SoundWant
 from transcode import Transcoder, codec_label, video_codec
 from media_files import MEDIA_FILTER, PlayItem, file_title
 from sound_panel import FLAT, SoundPanel, parse_gains
+import theme
 import worker_threads
 import youtube_music
 
@@ -47,14 +48,6 @@ SYNC_NUDGE_RATE = 0.06
 SEEK_STEP_MS = 5000
 CONTROLS_HIDE_MS = 2500
 
-ACCENT = "#58a6ff"
-TEXT = "#c9d1d9"
-MUTED = "#8b949e"
-BRIGHT = "#f0f6fc"
-
-# Segoe Fluent Icons (Windows 11) and Segoe MDL2 Assets (Windows 10) share these
-# code points; the plain symbols are only for a machine with neither.
-ICON_FONTS = ("Segoe Fluent Icons", "Segoe MDL2 Assets")
 GLYPHS = {
     "play": ("", "▶"), "pause": ("", "❚❚"), "prev": ("", "⏮"), "next": ("", "⏭"),
     "volume": ("", "🔊"), "mute": ("", "🔇"), "full": ("", "⛶"), "unfull": ("", "⛶"),
@@ -87,58 +80,51 @@ def speed_label(rate: float) -> str:
     return f"{rate:g}×"
 
 PLAYER_STYLE = """
-QWidget#playerRoot { background: #0d1117; }
-QFrame#stage { background: #010409; border: none; }
-QFrame#controls { background: #161b22; border-top: 1px solid #30363d; }
-QFrame#soundPanel { background: #161b22; border: 1px solid #30363d; }
-QFrame#soundPanel QToolButton { background: #21262d; color: #f0f6fc; border: 1px solid #30363d; border-radius: 6px; min-width: 28px; min-height: 28px; font-size: 12pt; }
-QFrame#soundPanel QToolButton:hover { background: #30363d; }
-QFrame#soundPanel QToolButton:disabled { color: #484f58; }
-QSlider::groove:vertical { width: 4px; background: #30363d; border-radius: 2px; }
-QSlider::add-page:vertical { background: #58a6ff; border-radius: 2px; }
-QSlider::sub-page:vertical { background: #30363d; border-radius: 2px; }
-QSlider::handle:vertical { background: #f0f6fc; width: 14px; height: 14px; margin: 0 -5px; border-radius: 7px; }
-QFrame#queuePanel { background: #161b22; border-left: 1px solid #30363d; }
-QLabel#nowTitle { color: #f0f6fc; font-weight: 600; font-size: 10.5pt; }
-QLabel#nowSub, QLabel#time, QLabel#queueHead { color: #8b949e; font-size: 9pt; }
-QLabel#time { font-family: "Cascadia Mono", "Consolas", monospace; }
-QLabel#queueHead { font-weight: 600; padding: 2px 4px; }
+QWidget#playerRoot, QFrame#stage, QFrame#controls { background: $bg; border: none; }
+QFrame#soundPanel { background: $card; border: 1px solid $line; }
+QFrame#soundPanel QToolButton { background: $card; border: 1px solid $line; border-radius: 10px; min-width: 32px; min-height: 32px; font-size: 12pt; }
+QFrame#soundPanel QToolButton:hover { background: $soft; }
+QFrame#soundPanel QToolButton:disabled { color: $dim; }
+QSlider::groove:vertical { width: 6px; background: $track; border-radius: 3px; }
+QSlider::add-page:vertical { background: $fill; border-radius: 3px; }
+QSlider::sub-page:vertical { background: $track; border-radius: 3px; }
+QSlider::handle:vertical { background: $fill; width: 16px; height: 16px; margin: 0 -5px; border-radius: 8px; }
+QFrame#queuePanel { background: $card; border: none; border-left: 1px solid $line; }
+QLabel#nowTitle { font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif; font-weight: 700; font-size: 17pt; }
+QLabel#nowSub, QLabel#time { color: $sub; font-size: 10pt; }
 
 QToolButton#icon, QToolButton#play { font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI Symbol"; }
-QToolButton#icon { background: transparent; color: #c9d1d9; border: none; border-radius: 6px; padding: 5px; min-width: 30px; min-height: 30px; font-size: 12pt; }
-QToolButton#icon:hover { background: #21262d; color: #f0f6fc; }
-QToolButton#icon:pressed { background: #1c2128; }
-QToolButton#icon:checked { color: #58a6ff; }
-QToolButton#icon:disabled { color: #484f58; }
-QToolButton#text { background: transparent; color: #c9d1d9; border: none; border-radius: 6px; padding: 5px 7px; min-height: 30px; font-family: "Segoe UI"; font-size: 9pt; font-weight: 600; }
-QToolButton#text:hover { background: #21262d; color: #f0f6fc; }
+QToolButton#icon { background: transparent; color: $ink; border: none; border-radius: 20px; min-width: 40px; min-height: 40px; font-size: 13pt; }
+QToolButton#icon:hover { background: $soft; }
+QToolButton#icon:pressed { background: $track; }
+QToolButton#icon:checked { background: $soft; color: $softink; }
+QToolButton#icon:disabled { color: $dim; }
+QToolButton#text { background: $card; color: $ink; border: 1px solid $line; border-radius: 18px; padding: 0 13px; min-height: 34px; font-size: 9.5pt; font-weight: 600; }
+QToolButton#text:hover { background: $soft; }
+QToolButton#text:checked { background: $soft; color: $softink; border-color: $fill; }
+QToolButton#text:disabled { color: $dim; }
 QToolButton#text::menu-indicator { image: none; width: 0; }
-QToolButton#play { background: #1f6feb; color: #ffffff; border: none; border-radius: 19px; min-width: 38px; max-width: 38px; min-height: 38px; max-height: 38px; font-size: 13pt; }
-QToolButton#play:hover { background: #388bfd; }
-QToolButton#play:pressed { background: #1a5fca; }
-QToolButton#play:disabled { background: #21262d; color: #484f58; }
+QToolButton#play { background: #FFC83D; color: #14213D; border: none; border-radius: 30px; min-width: 60px; max-width: 60px; min-height: 60px; max-height: 60px; font-size: 18pt; }
+QToolButton#play:hover { background: #FFD566; }
+QToolButton#play:pressed { background: #F2B71F; }
+QToolButton#play:disabled { background: $track; color: $dim; }
 
-QSlider#seek, QSlider#volume { background: transparent; }
-QSlider#seek { min-height: 18px; }
-QSlider::groove:horizontal { height: 4px; background: #30363d; border-radius: 2px; }
-QSlider::sub-page:horizontal { background: #58a6ff; border-radius: 2px; }
-QSlider::add-page:horizontal { background: #30363d; border-radius: 2px; }
-QSlider::handle:horizontal { background: #f0f6fc; width: 12px; height: 12px; margin: -4px 0; border-radius: 6px; }
-QSlider::handle:horizontal:hover { background: #ffffff; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }
-QSlider::sub-page:horizontal:disabled { background: #30363d; }
-QSlider::handle:horizontal:disabled { background: #484f58; }
+QSlider#seek, QSlider#volume { background: transparent; min-height: 22px; }
+QSlider::groove:horizontal { height: 6px; background: $track; border-radius: 3px; }
+QSlider::sub-page:horizontal { background: $fill; border-radius: 3px; }
+QSlider::add-page:horizontal { background: $track; border-radius: 3px; }
+QSlider::handle:horizontal { background: $fill; width: 16px; height: 16px; margin: -5px 0; border-radius: 8px; }
+QSlider::sub-page:horizontal:disabled { background: $track; }
+QSlider::handle:horizontal:disabled { background: $dim; }
 
-QListWidget#queue { background: transparent; border: none; outline: none; }
-QListWidget#queue::item { padding: 7px 8px; border-radius: 6px; color: #c9d1d9; }
-QListWidget#queue::item:hover { background: #1b2129; }
-QListWidget#queue::item:selected { background: #1c2b3d; color: #f0f6fc; }
-QToolButton#text:checked { color: #58a6ff; }
-
-QListWidget#lyrics { background: #010409; border: none; outline: none; color: #6e7681; font-size: 17pt; font-weight: 600; padding: 24px 0; }
+QListWidget#queue::item { padding: 11px 12px; border-radius: 12px; color: $ink; }
+QListWidget#queue::item:hover { background: $bg; }
+QListWidget#queue::item:selected { background: $soft; color: $softink; }
+QListWidget#lyrics { background: $bg; color: $sub; font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif; font-size: 18pt; font-weight: 700; padding: 24px 0; }
 QListWidget#lyrics[karaoke="true"] { font-size: 28pt; }
-QListWidget#lyrics::item { padding: 6px 24px; border-radius: 8px; }
-QListWidget#lyrics::item:hover { background: #0d1117; }
-QListWidget#lyrics::item:selected { background: transparent; color: #f0f6fc; }
+QListWidget#lyrics::item { padding: 6px 20px; border-radius: 12px; }
+QListWidget#lyrics::item:hover { background: $soft; }
+QListWidget#lyrics::item:selected { background: transparent; color: $ink; }
 """
 
 
@@ -518,29 +504,19 @@ class ArtView(QWidget):
 
     def _art_rect(self) -> QRect:
         width, height = self.width(), self.height()
-        side = int(min(width * 0.6, height * 0.55, 420))
-        return QRect((width - side) // 2, int(height * 0.42) - side // 2, side, side)
+        side = int(min(width * 0.8, height * (0.62 if self.message else 0.8), 440))
+        return QRect((width - side) // 2, int(height * (0.44 if self.message else 0.5)) - side // 2, side, side)
 
-    def _fonts(self) -> tuple[QFont, QFont]:
-        title = QFont(self.font())
-        title.setPointSize(14)
-        title.setBold(True)
-        line = QFont(self.font())
-        line.setPointSize(10)
-        return title, line
-
-    def _text_bottom(self) -> int:
-        title_font, line_font = self._fonts()
-        y = self._art_rect().bottom() + 22
-        if self.title:
-            y += QFontMetrics(title_font).height() + 4
-        lines = int(bool(self.subtitle)) + int(bool(self.message))
-        return y + lines * (QFontMetrics(line_font).height() + 4)
+    def _text_rect(self) -> QRect:
+        """Under the picture: what is being done, or went wrong. Its name is beside the buttons."""
+        width = min(self.width() - 48, 640)
+        height = QFontMetrics(self.font()).height() * 2 + 6
+        return QRect((self.width() - width) // 2, self._art_rect().bottom() + 20, width, height if self.message else 0)
 
     def _place_button(self) -> None:
         if not self.button.isHidden():      # placed even while the art view is off screen
             size = self.button.sizeHint()
-            self.button.setGeometry((self.width() - size.width()) // 2, self._text_bottom() + 10,
+            self.button.setGeometry((self.width() - size.width()) // 2, self._text_rect().bottom() + 10,
                                     size.width(), size.height())
 
     def mouseDoubleClickEvent(self, event: Any) -> None:
@@ -550,15 +526,14 @@ class ArtView(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        painter.fillRect(self.rect(), QColor("#010409"))
-        width = self.width()
+        painter.fillRect(self.rect(), theme.color("bg"))
         art = self._art_rect()
         side = art.width()
         if self.title or self.message:
             path = QPainterPath()
-            path.addRoundedRect(QRectF(art), 14, 14)
+            path.addRoundedRect(QRectF(art), 26, 26)
             if self.whole and self.pixmap is not None and not self.pixmap.isNull():
-                painter.fillPath(path, QBrush(QColor("#161b22")))
+                painter.fillPath(path, QBrush(theme.color("card")))
                 logo = self.pixmap.scaled(art.size() * 0.84, Qt.AspectRatioMode.KeepAspectRatio,
                                           Qt.TransformationMode.SmoothTransformation)
                 painter.drawPixmap(art.center() - logo.rect().center(), logo)
@@ -572,43 +547,26 @@ class ArtView(QWidget):
                 painter.drawPixmap(art, scaled, source)
                 painter.restore()
             else:
-                painter.fillPath(path, QBrush(QColor("#161b22")))
-                painter.setPen(QPen(QColor("#30363d"), 1))
+                painter.fillPath(path, QBrush(theme.color("card")))
+                painter.setPen(QPen(theme.color("line"), 1))
                 painter.drawPath(path)
                 font = QFont(self.glyph_font)
                 font.setPixelSize(max(24, side // 3))
                 painter.setFont(font)
-                painter.setPen(QColor("#484f58"))
+                painter.setPen(theme.color("fill"))
                 painter.drawText(art, Qt.AlignmentFlag.AlignCenter, self.glyph)
 
-        y = art.bottom() + 22
-        text_width = min(width - 48, 640)
-        left = (width - text_width) // 2
-        title_font, line_font = self._fonts()
-        if self.title:
-            font = title_font
-            metrics = QFontMetrics(font)
-            painter.setFont(font)
-            painter.setPen(QColor(BRIGHT))
-            painter.drawText(QRect(left, y, text_width, metrics.height()), Qt.AlignmentFlag.AlignCenter,
-                             metrics.elidedText(self.title, Qt.TextElideMode.ElideRight, text_width))
-            y += metrics.height() + 4
-        lines = [(self.subtitle, MUTED)] if self.subtitle else []
         if self.message:
-            lines.append((self.message, "#ff7b72" if self.message_is_error else ACCENT))
-        metrics = QFontMetrics(line_font)
-        painter.setFont(line_font)
-        for text, colour in lines:
-            painter.setPen(QColor(colour))
-            painter.drawText(QRect(left, y, text_width, metrics.height()), Qt.AlignmentFlag.AlignCenter,
-                             metrics.elidedText(text, Qt.TextElideMode.ElideRight, text_width))
-            y += metrics.height() + 4
+            painter.setFont(self.font())
+            painter.setPen(theme.color("bad" if self.message_is_error else "sub"))
+            painter.drawText(self._text_rect(), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap, self.message)
         painter.end()
 
 
 class PlayerWindow(QWidget):
     """A window of its own, so it can sit beside the downloader or go fullscreen."""
 
+    changed = Signal()                      # what plays, or whether it does
     volume_changed = Signal(int)
     equalizer_changed = Signal(str)
     file_replaced = Signal(str, str)        # old path, new path, after a conversion
@@ -625,7 +583,7 @@ class PlayerWindow(QWidget):
         self.setWindowTitle("Player — Video Batch Downloader")
         if icon is not None:
             self.setWindowIcon(icon)
-        self.setStyleSheet(PLAYER_STYLE)
+        self.setStyleSheet(theme.fill(PLAYER_STYLE))
         self.setMinimumSize(560, 380)
         self.resize(1120, 660)
 
@@ -715,8 +673,7 @@ class PlayerWindow(QWidget):
     # ------------------------------------------------------------------ UI
     @staticmethod
     def _pick_icon_font() -> str:
-        families = set(QFontDatabase.families())
-        return next((name for name in ICON_FONTS if name in families), "")
+        return theme.icon_font()
 
     def _glyph(self, name: str) -> str:
         fluent, fallback = GLYPHS[name]
@@ -752,12 +709,12 @@ class PlayerWindow(QWidget):
         main.setSpacing(0)
         self.stage = QFrame()
         self.stage.setObjectName("stage")
-        stage_layout = QVBoxLayout(self.stage)
+        stage_layout = QHBoxLayout(self.stage)
         stage_layout.setContentsMargins(0, 0, 0, 0)
         self.stack = QStackedWidget()
         self.video = QVideoWidget()
         self.video.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
-        self.video.setStyleSheet("background: #010409;")
+        self.video.setStyleSheet("background: black;")
         self.art = ArtView()
         if self._icon_font:
             self.art.glyph_font = QFont(self._icon_font)
@@ -773,15 +730,19 @@ class PlayerWindow(QWidget):
         self.lyrics_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.lyrics_view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.lyrics_view.itemClicked.connect(self._lyric_clicked)
-        self.stack.addWidget(self.lyrics_view)
-        stage_layout.addWidget(self.stack)
+        self.lyrics_view.hide()                 # beside the cover, while they are on
+        stage_layout.addWidget(self.stack, 1)
+        stage_layout.addWidget(self.lyrics_view, 1)
         main.addWidget(self.stage, 1)
 
         self.controls = QFrame()
         self.controls.setObjectName("controls")
         cl = QVBoxLayout(self.controls)
-        cl.setContentsMargins(16, 8, 16, 10)
-        cl.setSpacing(4)
+        cl.setContentsMargins(24, 10, 24, 16)
+        cl.setSpacing(8)
+        name_row = QHBoxLayout()
+        name_row.setSpacing(6)
+        cl.addLayout(name_row)
 
         seek_row = QHBoxLayout()
         seek_row.setSpacing(10)
@@ -812,27 +773,18 @@ class PlayerWindow(QWidget):
         self.back_btn.clicked.connect(lambda: self._skip(-10_000))
         self.fwd_btn = self._text_button("+10", "Forward 10 seconds (L)")
         self.fwd_btn.clicked.connect(lambda: self._skip(10_000))
-        bar.addWidget(self.prev_btn)
-        bar.addWidget(self.back_btn)
-        bar.addWidget(self.play_btn)
-        bar.addWidget(self.fwd_btn)
-        bar.addWidget(self.next_btn)
-        bar.addSpacing(10)
-        more = QHBoxLayout()            # a row of its own: with the rest, narrow windows cut the words off
-        more.setSpacing(4)
-
         now = QVBoxLayout()
         now.setSpacing(0)
         self.now_title = ElidedLabel("Nothing playing")
         self.now_title.setObjectName("nowTitle")
         self.now_title.setMinimumWidth(80)
-        self.now_sub = ElidedLabel("Play something from Downloads, History or Search, or open a file")
+        self.now_sub = ElidedLabel("Pick something from the app, or add a file")
         self.now_sub.setObjectName("nowSub")
         now.addWidget(self.now_title)
         now.addWidget(self.now_sub)
-        bar.addLayout(now, 1)
+        name_row.addLayout(now, 1)
 
-        self.download_btn = self._icon_button("download", "Download this (follows the Format setting)")
+        self.download_btn = self._icon_button("download", "Download this, as chosen beside Save as")
         self.download_btn.clicked.connect(self._download_current)
         self.shuffle_btn = self._icon_button("shuffle", "Shuffle: off (S)", checkable=True)
         self.shuffle_btn.toggled.connect(self._set_shuffle)
@@ -891,13 +843,16 @@ class PlayerWindow(QWidget):
         self.queue_btn.toggled.connect(self._toggle_queue)
         self.full_btn = self._icon_button("full", "Fullscreen (F)")
         self.full_btn.clicked.connect(self.toggle_fullscreen)
-        for widget in (self.lyrics_btn, self.edit_lyrics_btn, self.karaoke_btn, self.sound_btn, self.speed_btn, self.sleep_btn):
-            more.addWidget(widget)
-        more.addStretch(1)
-        for widget in (self.download_btn, self.shuffle_btn, self.repeat_btn,                       self.mute_btn, self.volume, self.queue_btn, self.full_btn):
+        for widget in (self.lyrics_btn, self.edit_lyrics_btn, self.karaoke_btn, self.sound_btn, self.speed_btn, self.sleep_btn, self.download_btn):
+            name_row.addWidget(widget)
+        bar.addStretch(1)
+        for widget in (self.shuffle_btn, self.prev_btn, self.back_btn, self.play_btn, self.fwd_btn, self.next_btn, self.repeat_btn):
             bar.addWidget(widget)
+        bar.addSpacing(12)
+        for widget in (self.mute_btn, self.volume, self.queue_btn, self.full_btn):
+            bar.addWidget(widget)
+        bar.addStretch(1)
         cl.addLayout(bar)
-        cl.addLayout(more)
         self.karaoke_note = QLabel()
         self.karaoke_note.setObjectName("nowSub")
         self.karaoke_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -940,11 +895,11 @@ class PlayerWindow(QWidget):
         self.queue_panel.setObjectName("queuePanel")
         self.queue_panel.setFixedWidth(300)
         ql = QVBoxLayout(self.queue_panel)
-        ql.setContentsMargins(10, 10, 10, 10)
+        ql.setContentsMargins(12, 16, 12, 12)
         ql.setSpacing(6)
         head = QHBoxLayout()
-        self.queue_head = QLabel("UP NEXT")
-        self.queue_head.setObjectName("queueHead")
+        self.queue_head = QLabel("Up next")
+        self.queue_head.setObjectName("heading")
         head.addWidget(self.queue_head, 1)
         head.addWidget(self.radio_btn)
         open_btn = self._icon_button("open", "Add files to the queue (Ctrl+O)")
@@ -1069,7 +1024,7 @@ class PlayerWindow(QWidget):
             self.queue.addItem(row)
         self.queue.blockSignals(False)
         count = len(self.items)
-        self.queue_head.setText(f"UP NEXT  ·  {count}" if count else "UP NEXT")
+        self.queue_head.setText(f"Up next  ·  {count}" if count else "Up next")
 
     def _label_row(self, row: QListWidgetItem, item: PlayItem) -> None:
         playing = item is self.current
@@ -1079,7 +1034,7 @@ class PlayerWindow(QWidget):
         font = QFont(self.queue.font())
         font.setBold(playing)
         row.setFont(font)
-        row.setForeground(QColor(ACCENT if playing else TEXT))
+        row.setForeground(theme.color("softink" if playing else "ink"))
 
     def _restyle_queue(self) -> None:
         for row in range(self.queue.count()):
@@ -1149,6 +1104,15 @@ class PlayerWindow(QWidget):
                 self.enqueue(items)
 
     # ------------------------------------------------------------ playback
+    def use_theme(self) -> None:
+        """Again in the colours now in use."""
+        self.setStyleSheet(theme.fill(PLAYER_STYLE))
+        self._restyle_queue()
+
+    @property
+    def is_playing(self) -> bool:
+        return self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+
     @property
     def _live(self) -> bool:
         """A TV channel is on: there is nothing to move through, speed up or download."""
@@ -1677,6 +1641,7 @@ class PlayerWindow(QWidget):
         item = self.current
         if item is None:
             self.stack.setCurrentWidget(self.art)
+            self.lyrics_view.hide()
             return
         if item.is_audio:
             show_video = False
@@ -1688,7 +1653,8 @@ class PlayerWindow(QWidget):
         if self.art.message_is_error or item.codec or self._converting(item):
             show_video = False
         lyrics = self._lyrics_on and item.is_audio and not self.art.message
-        self.stack.setCurrentWidget(self.video if show_video else self.lyrics_view if lyrics else self.art)
+        self.stack.setCurrentWidget(self.video if show_video else self.art)
+        self.lyrics_view.setVisible(bool(lyrics))
         self.edit_lyrics_btn.setVisible(bool(lyrics))
 
     # ------------------------------------------------------------ karaoke
@@ -2000,6 +1966,7 @@ class PlayerWindow(QWidget):
             self._show_chrome()
         if self._karaoke_playing:
             self._prepare_next_karaoke()        # the queue may have a new next item
+        self.changed.emit()
 
     # ------------------------------------------------------------- volume
     def _set_volume(self, value: int) -> None:
